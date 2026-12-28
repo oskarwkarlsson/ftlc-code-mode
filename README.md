@@ -6,6 +6,8 @@
 
 A **fast C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/ftlc)** — giving AI coding agents native-speed compute, workspace-confined loopback tools, and aggressive context-token savings in a **single zero-dependency static binary** (~620 KB, compiled by FTLC itself in ~150–210 ms).
 
+[Install](#install-and-update) · [Update](#update-code-mode-and-ftlc) · [Agent skill](#companion-skill-for-coding-agents) · [MCP setup](#use-as-an-mcp-server)
+
 ## Why `ftlc-code-mode`?
 
 Instead of serial JSON tool calls (`grep` → `read` → `edit` → `sh`) or cold-starting an interpreter on every turn, agents run one fast C++23 cell:
@@ -24,15 +26,46 @@ Instead of serial JSON tool calls (`grep` → `read` → `edit` → `sh`) or col
 
 ## Quickstart
 
+### Install and update
+
+On **x86-64 Linux or WSL**, install with Bash, Git, curl, awk and GNU coreutils. Review the [installer](scripts/install.sh) before running it.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oskarwkarlsson/ftlc-code-mode/main/scripts/install.sh | bash
+```
+
+**Verify the installation** in a trusted directory. The following cell should print `42`.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+ftlc-code-mode eval 'std::printf("%d\n", 6 * 7);'
+```
+
+The installer builds GitHub `main` in a temporary directory and puts `ftlc-code-mode` and `ftlc-update` in `~/.local/bin`. It reuses your compiler if available. Otherwise it downloads FTLC from the upstream GitHub release and checks the published SHA-256 before running it. It requires no sudo and leaves your shell profile alone.
+
+### Update Code Mode and FTLC
+
+```sh
+ftlc-update --check      # Compare versions without installing
+ftlc-update              # Rebuild Code Mode, keeping the compiler
+ftlc-update --compiler   # Upgrade the local compiler and rebuild Code Mode
+ftlc-update --source .   # Rebuild from the current trusted checkout
+ftlc-update --help       # Show all options
+```
+
+For a custom directory or a trusted local checkout, run `INSTALL_DIR="$HOME/tools/bin" bash scripts/install.sh --source .` and add that directory to `PATH`. The helper remembers its directory. If you manage FTLC elsewhere, keep `FTLC_BIN` set to its absolute path for both installation and execution, and update that compiler separately.
+
+Save any session data you need, then restart running MCP servers or daemons after updating. A failed download, checksum or build leaves the existing installation in place. To roll back Code Mode, rerun the local command from a trusted earlier checkout containing the installer.
+
 ### Companion skill for coding agents
 
-The [FTLC Code Mode skill](skills/ftlc-code-mode/SKILL.md) shows agents how to batch searches, spot incomplete results, keep output small and reuse session state. Copy or symlink the entire `skills/ftlc-code-mode` directory into your agent’s skills directory, then reload skills. Build the runtime below and configure MCP or use the CLI.
+The [FTLC Code Mode skill](skills/ftlc-code-mode/SKILL.md) shows agents how to batch searches, spot incomplete results, keep output small and reuse session state. Copy or symlink the entire `skills/ftlc-code-mode` directory into your agent’s skills directory, then reload skills. Once the runtime is installed, [configure MCP](#use-as-an-mcp-server) or use the CLI.
 
 Try asking your agent to “Use ftlc-code-mode to count how many headers under src mention SearchInfo, then show where it’s defined.”
 
-### Build
+### Build manually
 
-Requires [`ftlc`](https://github.com/rysana-os/ftlc) (`curl -fsSL https://ftlc.sh | bash`) on x86-64 Linux:
+With [`ftlc`](https://github.com/rysana-os/ftlc) available on x86-64 Linux, run the following in a checkout.
 
 ```sh
 ./build.sh
@@ -118,8 +151,9 @@ If capture or storage cannot retain everything, the status footer reports lost b
 ## Tests & Benchmarks
 
 ```sh
-python3 tests/test_e2e.py
-python3 bench/bench.py
+bash tests/test_install.sh
+uv run --no-project python tests/test_e2e.py
+uv run --no-project python bench/bench.py
 ```
 
 ## Security Model
