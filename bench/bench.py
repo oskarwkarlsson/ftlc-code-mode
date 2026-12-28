@@ -16,6 +16,18 @@ def median(xs):
     return s[len(s) // 2]
 
 
+def wait_for_daemon(proc, sock, timeout_s=5.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            err = proc.stderr.read() if proc.stderr else ""
+            raise RuntimeError(f"daemon exited early ({proc.returncode}): {err.strip()}")
+        if sock.exists():
+            return
+        time.sleep(0.01)
+    raise RuntimeError(f"daemon socket did not appear within {timeout_s}s")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         ws = Path(td) / "ws"
@@ -29,8 +41,7 @@ def main():
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
-            while not sock.exists():
-                time.sleep(0.01)
+            wait_for_daemon(proc, sock)
 
             def eval_daemon(code, opt="3", cache_on=True):
                 cmd = [BIN, "eval", "--json", "--workspace", str(ws), "--cache-dir", str(cache),
@@ -52,31 +63,40 @@ def main():
             print(f"Tiny cell cold -O3: compile={d3['compile_ms']}ms run={d3['run_ms']}ms total={d3['total_ms']}ms")
             print(f"Tiny cell cached hit (median of 10): server={median([x[1]['total_ms'] for x in hits])}ms wall={median([x[0] for x in hits]):.1f}ms")
 
-            # 2. Compute kernel: sum of squares 1..20_000_000
+            # 2. Compute kernel: modular sum of squares 1..20_000_000 (overflow-free, verified vs python3)
             cpp_compute = """
-long long acc = 0;
-for (long long i = 1; i <= 20000000LL; ++i) acc += i * i;
-std::printf("%lld\\n", acc);
+#include <cstdint>
+constexpr uint64_t MOD = 1000000007ULL;
+uint64_t acc = 0;
+for (uint64_t i = 1; i <= 20000000ULL; ++i) {
+    acc += (i * i) % MOD;
+    if (acc >= MOD) acc -= MOD;
+}
+std::printf("%llu\\n", static_cast<unsigned long long>(acc));
 """
             _, dc_cold = eval_daemon(cpp_compute, opt="3", cache_on=True)
             _, dc_hit = eval_daemon(cpp_compute, opt="3", cache_on=True)
             py_t0 = time.perf_counter()
-            subprocess.run(["python3", "-c", "print(sum(i*i for i in range(1, 20000001)))"],
-                           capture_output=True, text=True, check=True)
+            py_res = subprocess.run(
+                ["python3", "-c", "MOD=1000000007; acc=0\nfor i in range(1,20000001):\n acc=(acc+(i*i)%MOD)%MOD\nprint(acc)"],
+                capture_output=True, text=True, check=True,
+            )
             py_ms = (time.perf_counter() - py_t0) * 1000
-            print(f"Sum of squares 20M (FTLC -O3 cold): compile={dc_cold['compile_ms']}ms run={dc_cold['run_ms']}ms total={dc_cold['total_ms']}ms")
-            print(f"Sum of squares 20M (FTLC -O3 cached): run={dc_hit['run_ms']}ms total={dc_hit['total_ms']}ms")
-            print(f"Sum of squares 20M (python3): total={py_ms:.0f}ms")
+            assert dc_cold["stdout"].strip() == py_res.stdout.strip(), (dc_cold["stdout"], py_res.stdout)
+            assert dc_hit["stdout"].strip() == py_res.stdout.strip()
+            print(f"Mod sum of squares 20M (FTLC -O3 cold): compile={dc_cold['compile_ms']}ms run={dc_cold['run_ms']}ms total={dc_cold['total_ms']}ms")
+            print(f"Mod sum of squares 20M (FTLC -O3 cached): run={dc_hit['run_ms']}ms total={dc_hit['total_ms']}ms")
+            print(f"Mod sum of squares 20M (python3): total={py_ms:.0f}ms")
             print(f"Speedup vs python3 (cold incl. compile): {py_ms / max(1, dc_cold['total_ms']):.1f}x")
             print(f"Speedup vs python3 (cached): {py_ms / max(1, dc_hit['total_ms']):.1f}x")
 
-            # 3. Single MCP vs CLI overhead note
             subprocess.run([BIN, "stop", "--workspace", str(ws), "--socket", str(sock)],
                            capture_output=True, text=True, check=True)
             proc.wait(timeout=5)
         finally:
             if proc.poll() is None:
                 proc.kill()
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

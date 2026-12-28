@@ -68,6 +68,7 @@ inline json::Value tool_definitions(const Config& cfg) {
         props.set("session", str_p("Session name (default: 'default')."));
         props.set("opt", str_p("Optimization level: '0' (fastest build), '1', '2', '3' (default), 's', or 'z'."));
         props.set("timeout_ms", int_p("Execution timeout in milliseconds."));
+        props.set("max_output_bytes", int_p("Per-call total output budget override (>= 256)."));
         props.set("reset", bool_p("Clear session state and defs before running."));
         props.set("diff_opt", bool_p("Run at -O0 and -O<opt> to detect UB differences."));
         props.set("cache", bool_p("Use content-addressed build cache (default: true)."));
@@ -268,6 +269,14 @@ inline int serve_stdio(const Config& cfg) {
                 er.session = std::string(args.str_or("session", "default"));
                 er.opt = std::string(args.str_or("opt"));
                 er.timeout_ms = args.int_or("timeout_ms", 0);
+                if (const auto* mobv = args.get("max_output_bytes"); mobv && !mobv->is_null()) {
+                    auto mob = args.opt_int("max_output_bytes");
+                    if (!mob || *mob < 256) {
+                        if (!reply(rpc_error(id, -32602, "invalid 'max_output_bytes' (expected integer >= 256)"))) break;
+                        continue;
+                    }
+                    er.max_output_bytes = static_cast<size_t>(*mob);
+                }
                 er.reset = args.bool_or("reset", false);
                 er.diff_opt = args.bool_or("diff_opt", false);
                 er.cache = args.bool_or("cache", true);

@@ -277,6 +277,19 @@ inline int serve(const Config& cfg) {
                     er.session = std::string(req.str_or("session", "default"));
                     er.opt = std::string(req.str_or("opt"));
                     er.timeout_ms = req.int_or("timeout_ms", 0);
+                    if (const auto* mobv = req.get("max_output_bytes"); mobv && !mobv->is_null()) {
+                        auto mob = req.opt_int("max_output_bytes");
+                        if (!mob || *mob < 256) {
+                            resp.set("ok", false);
+                            resp.set("error", "invalid 'max_output_bytes' (expected integer >= 256)");
+                            std::string wire = json::dump(resp);
+                            wire.push_back('\n');
+                            (void)write_all(cfd, wire);
+                            close(cfd);
+                            continue;
+                        }
+                        er.max_output_bytes = static_cast<size_t>(*mob);
+                    }
                     er.reset = req.bool_or("reset", false);
                     er.diff_opt = req.bool_or("diff_opt", false);
                     er.cache = req.bool_or("cache", true);

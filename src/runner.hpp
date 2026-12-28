@@ -63,6 +63,7 @@ struct EvalRequest {
     std::string session = "default";
     std::string opt;         // "", "0", "1", "2", "3", "s"
     int64_t timeout_ms = 0;  // 0 = config default
+    size_t max_output_bytes = 0;  // 0 = config default
     bool reset = false;
     bool diff_opt = false;
     bool cache = true;
@@ -644,12 +645,19 @@ public:
             if (dr.timed_out) {
                 resp.error = "diff-opt timed out after " + std::to_string(timeout_ms * 2 + 5000) + "ms";
             } else if (dr.exit_code != 0) {
+                bool has_err_diag = false;
+                for (const auto& d : resp.diagnostics) {
+                    if (d.severity == "error" || d.severity == "fatal") {
+                        has_err_diag = true;
+                        break;
+                    }
+                }
                 bool has_diff_marker = dr.err.contains("differs at line") || dr.err.contains("exit status differs");
-                resp.diff_opt_mismatch = resp.diagnostics.empty() && has_diff_marker;
-                if (!resp.diff_opt_mismatch && !resp.diagnostics.empty()) resp.compile_failed = true;
+                resp.diff_opt_mismatch = !has_err_diag && has_diff_marker;
+                if (!resp.diff_opt_mismatch && has_err_diag) resp.compile_failed = true;
             }
             resp.ok = dr.ok();
-            apply_state_and_budget(resp, state);
+            apply_state_and_budget(resp, state, req.max_output_bytes);
             finalize_total(resp, total_t0);
             return resp;
         }
@@ -696,7 +704,7 @@ public:
                 if (resp.diagnostics.empty() && !cr.err.empty()) {
                     resp.stderr_text = fs::clean_terminal_output(cr.err);
                 }
-                apply_state_and_budget(resp, state);
+                apply_state_and_budget(resp, state, req.max_output_bytes);
                 finalize_total(resp, total_t0);
                 return resp;
             }
@@ -746,7 +754,7 @@ public:
             resp.error = "execution timed out after " + std::to_string(timeout_ms) + "ms";
         }
 
-        apply_state_and_budget(resp, state);
+        apply_state_and_budget(resp, state, req.max_output_bytes);
         finalize_total(resp, total_t0);
         return resp;
     }
@@ -1040,13 +1048,13 @@ private:
     }
 
     // Strict total output budget across diagnostics, stdout, stderr, and error text.
-    void apply_state_and_budget(EvalResponse& resp, SessionState& state) {
+    void apply_state_and_budget(EvalResponse& resp, SessionState& state, size_t max_bytes_override = 0) {
         StateDelta delta = state.take_delta();
         resp.state_set = std::move(delta.set_keys);
         resp.state_del = std::move(delta.del_keys);
         resp.state_total = state.kv_count();
 
-        size_t total_limit = cfg_.max_output_bytes;
+        size_t total_limit = (max_bytes_override >= 256) ? max_bytes_override : cfg_.max_output_bytes;
         size_t diag_budget = total_limit / 2;
         size_t diag_bytes = 0;
         size_t keep_diags = 0;

@@ -1,10 +1,10 @@
 # ftlc-code-mode
 
-A **fast C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/ftlc)** — giving AI coding agents native-speed compute, workspace-confined loopback tools, and aggressive context-token savings in a **single zero-dependency static binary** (~590 KB, compiled by FTLC itself in ~150 ms).
+A **fast C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/ftlc)** — giving AI coding agents native-speed compute, workspace-confined loopback tools, and aggressive context-token savings in a **single zero-dependency static binary** (~620 KB, compiled by FTLC itself in ~150–210 ms).
 
 ## Why `ftlc-code-mode`?
 
-It combines the best lessons from `py-codemode` and FTLC:
+Instead of serial JSON tool calls (`grep` → `read` → `edit` → `sh`) or cold-starting an interpreter on every turn, agents run one fast C++23 cell:
 
 - **Code Mode batching:** Orchestrate searches, edits, shell commands, and heavy numeric computation inside one C++23 cell instead of burning serial JSON tool turns.
 - **Native speed + content-addressed caching:** Cold `-O3` cell compile+run takes tens of milliseconds; cached re-runs execute the binary directly in ~1–2 ms. `cm::parallel(...)` fans out work across real `std::thread`s with no GIL.
@@ -36,15 +36,15 @@ Produces `build/ftlc-code-mode` (static executable).
 {
   "mcpServers": {
     "ftlc-code-mode": {
-      "command": "/home/oskar/ftlc-code-mode/build/ftlc-code-mode",
-      "args": ["mcp", "--workspace", "."]
+      "command": "/path/to/ftlc-code-mode/build/ftlc-code-mode",
+      "args": ["mcp", "--workspace", "/path/to/your/workspace"]
     }
   }
 }
 ```
 
 MCP tools exposed:
-- `ftlc_eval` — compile & run a C++23 snippet (or full `main()`), with optional `opt`, `diff_opt`, `wall`, `ubsan`, `timeout_ms`, `reset`, `cache`.
+- `ftlc_eval` — compile & run a C++23 snippet (or full `main()`), with optional `session`, `opt`, `timeout_ms`, `max_output_bytes`, `diff_opt`, `wall`, `ubsan`, `reset`, `cache`.
 - `ftlc_def` — register/append shared C++23 structs, helpers, or `#include`s compiled into subsequent cells.
 - `ftlc_reset` — clear session KV state and defs.
 - `ftlc_status` — inspect FTLC version, workspace, cache dir, and session summary.
@@ -90,6 +90,11 @@ python3 bench/bench.py
 
 ## Security Model
 
-- All file tools (`read`, `write`, `edit`, `patch_lines`, `glob`, `grep_json`) and `cm::sh()` `cwd` are confined to `--workspace` (artifact reads allowed inside the runtime artifact dir). `cm::sh()` itself runs `/bin/sh -c` without an OS sandbox; pass `--no-shell` to disable it.
+- Workspace confinement applies **only to the `cm::*` loopback file tools** (`read`, `write`, `edit`, `patch_lines`, `glob`, `grep_json`) and `cm::sh()` `cwd` (artifact reads are also allowed inside the runtime artifact dir).
+- **Compiled C++23 cells run natively as the local user with NO OS sandbox** (even with `--no-shell`), and `cm::sh()` runs `/bin/sh -c` without an OS sandbox. Run inside a container/VM/sandbox wrapper if executing untrusted code.
 - Secrets (`AWS_*`, `OPENAI_*`, `ANTHROPIC_*`, `GITHUB_TOKEN`, etc.) are stripped from both cells and `cm::sh()`; pass explicit names with `--allow-env <VAR>`.
 - Subprocesses run in isolated process groups for clean `SIGINT` → `SIGKILL` timeout cleanup (including background grandchildren holding pipes open).
+
+## License
+
+MIT ([LICENSE](LICENSE))

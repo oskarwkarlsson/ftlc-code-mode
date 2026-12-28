@@ -64,12 +64,16 @@ inline std::string default_runtime_dir(const std::string& workspace) {
     std::string base = env_or("XDG_RUNTIME_DIR");
     if (base.empty()) base = env_or("XDG_CACHE_HOME");
     std::string id = ftl::sha256_hex(workspace).substr(0, 16);
+    std::string tmp_fallback = "/tmp/ftlc-code-mode-" + std::to_string(getuid()) + "/" + id;
     if (base.empty()) {
         std::string home = env_or("HOME");
-        if (!home.empty()) base = home + "/.cache";
-        else return "/tmp/ftlc-code-mode-" + std::to_string(getuid()) + "/" + id;
+        if (home.empty()) return tmp_fallback;
+        base = home + "/.cache";
     }
-    return base + "/ftlc-code-mode/" + id;
+    std::string cand = base + "/ftlc-code-mode/" + id;
+    // Keep room for "/lb-<pid>-<seq>.sock" (~24 chars) inside Linux's 107-byte AF_UNIX sun_path limit.
+    if (cand.size() > 80) return tmp_fallback;
+    return cand;
 }
 
 inline std::string default_cache_dir() {

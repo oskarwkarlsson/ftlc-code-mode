@@ -168,11 +168,11 @@ public:
                 "Atomic bottom-up hash-verified line edits using line:hh anchors.");
         }
         add("glob", "cm::glob(pattern, limit=200)", "List workspace files matching glob pattern.");
-        add("grep", "cm::grep(pattern, path=\"\", glob=\"\", limit=100, hashed=-1)",
-            "Regex search with per-line length cap (returns JSON lines).");
+        add("grep_json", "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100, hashed=-1)",
+            "Regex search with per-line length cap (returns JSON array string).");
         if (cfg_.allow_shell) {
             add("sh", "cm::sh(cmd, cwd=\"\", timeout_ms=0)",
-                "Run shell command in workspace with scrubbed env; returns {code, ok, stdout, stderr, timed_out}.");
+                "Run shell command in workspace with scrubbed env; returns {code, ok, timed_out, elapsed_ms, stdout_str, stderr_str}.");
         }
         add("state_get", "cm::state_get(key)", "Read a cross-cell string value from host session state.");
         add("state_put", "cm::state_put(key, value)", "Store a cross-cell string value in host session state.");

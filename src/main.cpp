@@ -93,6 +93,8 @@ int main(int argc, char** argv) {
     std::string session = "default";
     std::string opt_override;
     std::string code_file;
+    bool timeout_from_cli = false;
+    bool max_output_from_cli = false;
     bool json_out = false;
     bool diff_opt = false;
     bool wall = false;
@@ -128,6 +130,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             cfg.timeout_ms = v;
+            timeout_from_cli = true;
         } else if (a == "--max-output-bytes") {
             int64_t v = 0;
             if (!parse_pos_int64(need(a), v) || v < 256) {
@@ -135,6 +138,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             cfg.max_output_bytes = static_cast<size_t>(v);
+            max_output_from_cli = true;
         } else if (a == "--hashline") {
             if (!cm::parse_hashline_mode(need(a), cfg.hashline)) {
                 std::fprintf(stderr, "invalid --hashline mode (expected off, opt-in, or default)\n");
@@ -263,8 +267,9 @@ int main(int argc, char** argv) {
         req.set("cmd", "eval");
         req.set("code", code);
         req.set("session", session);
-        req.set("opt", cfg.default_opt);
-        req.set("timeout_ms", cfg.timeout_ms);
+        if (!opt_override.empty()) req.set("opt", opt_override);
+        if (timeout_from_cli) req.set("timeout_ms", cfg.timeout_ms);
+        if (max_output_from_cli) req.set("max_output_bytes", static_cast<int64_t>(cfg.max_output_bytes));
         req.set("reset", reset_before);
         req.set("diff_opt", diff_opt);
         req.set("cache", cfg.cache_enabled);
@@ -274,7 +279,7 @@ int main(int argc, char** argv) {
         cm::json::Value resp_j;
         cm::EvalResponse res;
         int connect_errno = 0;
-        int64_t t_sec = std::max<int64_t>(1, cfg.timeout_ms / 1000);
+        int64_t t_sec = std::clamp<int64_t>(cfg.timeout_ms / 1000, 1, 86400);
         int recv_timeout_sec = static_cast<int>(diff_opt ? (2 * t_sec + 90) : (t_sec + 90));
         if (cm::daemon::send_request(cfg.socket_path, req, resp_j, err, &connect_errno, recv_timeout_sec)) {
             res = cm::EvalResponse::from_json(resp_j);
@@ -285,6 +290,7 @@ int main(int argc, char** argv) {
             er.session = session;
             er.opt = cfg.default_opt;
             er.timeout_ms = cfg.timeout_ms;
+            er.max_output_bytes = cfg.max_output_bytes;
             er.reset = reset_before;
             er.diff_opt = diff_opt;
             er.cache = cfg.cache_enabled;

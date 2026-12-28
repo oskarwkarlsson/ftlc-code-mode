@@ -559,7 +559,65 @@ std::printf("ext=%d|env=%d\n", p.ends_with(".svg") ? 1 : 0, (ad && *ad) ? 1 : 0)
                       ws, cache)
     assert rc == 0 and d["stdout"].strip() == "1|0|0", d
 
-    print("  [ok] all 21 hardening & Neon-review regressions verified")
+    # 21. Per-eval --max-output-bytes override, daemon default preservation, and MCP validation
+    proc_mob = subprocess.Popen(
+        [BIN, "serve", "--workspace", str(ws), "--cache-dir", str(cache), "--socket", str(sock)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for _ in range(50):
+            if sock.exists():
+                break
+            time.sleep(0.02)
+        rc, d = eval_json('for (int i = 0; i < 400; ++i) std::printf("row-%04d payload line\\n", i);',
+                          ws, cache, sock=sock, extra=["--max-output-bytes", "1024"])
+        assert rc == 0 and len(d["stdout"]) <= 1024, (len(d["stdout"]), d["stdout"])
+        run_cli(["stop"], ws, cache, sock=sock)
+        proc_mob.wait(timeout=5)
+    finally:
+        if proc_mob.poll() is None:
+            proc_mob.kill()
+            proc_mob.wait(timeout=5)
+
+    # Reverse direction: daemon started with custom defaults is NOT clobbered by plain CLI eval
+    proc_def = subprocess.Popen(
+        [BIN, "serve", "--workspace", str(ws), "--cache-dir", str(cache), "--socket", str(sock),
+         "--max-output-bytes", "1024", "--opt", "0"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for _ in range(50):
+            if sock.exists():
+                break
+            time.sleep(0.02)
+        rc, d = eval_json('for (int i = 0; i < 400; ++i) std::printf("row-%04d payload line\\n", i);',
+                          ws, cache, sock=sock)
+        assert rc == 0 and len(d["stdout"]) <= 1024 and d["opt"] == "0", (len(d["stdout"]), d["opt"])
+        run_cli(["stop"], ws, cache, sock=sock)
+        proc_def.wait(timeout=5)
+    finally:
+        if proc_def.poll() is None:
+            proc_def.kill()
+            proc_def.wait(timeout=5)
+
+    # MCP respects max_output_bytes and rejects invalid (< 256) with -32602
+    p_mob = subprocess.Popen(
+        [BIN, "mcp", "--workspace", str(ws), "--cache-dir", str(cache)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    mob_reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "ftlc_eval", "arguments": {"code": 'for (int i=0;i<400;++i) std::printf("row-%04d payload\\n", i);', "max_output_bytes": 1024}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "ftlc_eval", "arguments": {"code": "return 0;", "max_output_bytes": 100}}},
+    ]
+    out_mob, _ = p_mob.communicate("\n".join(json.dumps(r) for r in mob_reqs) + "\n", timeout=15)
+    mob_resps = [json.loads(x) for x in out_mob.strip().splitlines()]
+    assert len(mob_resps) == 2
+    assert len(mob_resps[0]["result"]["content"][0]["text"]) <= 1150, mob_resps[0]
+    assert mob_resps[1].get("error", {}).get("code") == -32602, mob_resps[1]
+
+    print("  [ok] all 21 regression checks verified")
 
 
 def main():
