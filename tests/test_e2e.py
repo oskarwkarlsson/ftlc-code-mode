@@ -21,7 +21,7 @@ def run_cli(args, workspace, cache_dir, sock=None, env_extra=None, input_text=No
     env["SECRET_API_KEY"] = "super-secret-xyz"
     if env_extra:
         env.update(env_extra)
-    return subprocess.run(cmd, input=input_text, capture_output=True, text=True, env=env, timeout=30)
+    return subprocess.run(cmd, input=input_text, capture_output=True, text=True, env=env, timeout=30, check=False)
 
 
 def eval_json(code, workspace, cache_dir, sock=None, extra=None, env_extra=None):
@@ -209,7 +209,7 @@ int main() {
 }
 """
     rc, d = eval_json(code, ws, cache, extra=["--diff-opt"])
-    assert d["exit_code"] in (0, 1), d
+    assert rc == (0 if d["ok"] else 1) and d["exit_code"] in (0, 1), d
     print(f"  [ok] --diff-opt ran (ok={d['ok']}, mismatch={d['diff_opt_mismatch']})")
 
 
@@ -239,6 +239,26 @@ def test_daemon_state_and_defs(ws, cache, sock):
                             ws, cache, sock=sock)
         assert rc2 == 0 and d2["stdout"].strip() == "val=81", d2
         assert not d2.get("state_set") and not d2.get("state_del"), d2
+
+        # A previous key removed after an update is a deletion, a transient key is not.
+        rc, delta = eval_json(
+            'cm::state_put("sq","2"); cm::state_del("sq");'
+            'cm::state_put("tmp","0"); cm::state_del("tmp");',
+            ws, cache, sock=sock,
+        )
+        assert rc == 0 and delta.get("state_del") == ["sq"] and not delta.get("state_set"), delta
+        assert delta["state_total"] == 0
+        rc, restored = eval_json('cm::state_put("sq","81");', ws, cache, sock=sock)
+        assert rc == 0 and restored["state_set"] == ["sq"]
+
+        # Headers in shared definitions must invalidate the same cell too.
+        header = ws / "shared.hpp"
+        header.write_text("constexpr int value=7;\n")
+        assert run_cli(["def", f'#include "{header}"'], ws, cache, sock=sock).returncode == 0
+        for value in (7, 9):
+            header.write_text(f"constexpr int value={value};\n")
+            rc, d = eval_json('std::printf("%d", value);', ws, cache, sock=sock)
+            assert rc == 0 and d["stdout"] == str(value), d
 
         # Reset clears state and defs
         rr = run_cli(["reset"], ws, cache, sock=sock)
@@ -307,6 +327,13 @@ def test_cleanup_and_sigterm(ws, cache, sock):
     assert rc3 == 0 and d3["ok"], d3
     leftover = list(rt.rglob("cell-*.cpp"))
     assert not leftover, f"leaked cell source files: {leftover}"
+    # A legacy daemon uses the unversioned header in the runtime root.
+    headers = list(rt.rglob("cm_prelude.hpp"))
+    assert len(headers) == 1 and headers[0].parent.name.startswith("src-"), headers
+    legacy = headers[0].parent.parent / "cm_prelude.hpp"
+    legacy.write_text("#error legacy header\n")
+    rc, d = eval_json('cm::glob("*.txt");', ws, cache, extra=["--no-cache"], env_extra=env_rt)
+    assert rc == 0 and legacy.read_text() == "#error legacy header\n", d
 
     # SIGTERM must stop daemon cleanly and unlink daemon.sock
     proc = subprocess.Popen(
@@ -614,10 +641,169 @@ std::printf("ext=%d|env=%d\n", p.ends_with(".svg") ? 1 : 0, (ad && *ad) ? 1 : 0)
     out_mob, _ = p_mob.communicate("\n".join(json.dumps(r) for r in mob_reqs) + "\n", timeout=15)
     mob_resps = [json.loads(x) for x in out_mob.strip().splitlines()]
     assert len(mob_resps) == 2
-    assert len(mob_resps[0]["result"]["content"][0]["text"]) <= 1150, mob_resps[0]
+    assert len(mob_resps[0]["result"]["content"][0]["text"].encode()) <= 1024, mob_resps[0]
     assert mob_resps[1].get("error", {}).get("code") == -32602, mob_resps[1]
 
     print("  [ok] all 21 regression checks verified")
+
+
+def test_header_changes(ws, cache):
+    inner = ws / "value.hpp"
+    outer = ws / "outer.hpp"
+    outer.write_text(f'#include "{inner}"\n')
+    code = f'#include "{outer}"\nstd::printf("%d", rate);'
+    for value in (7, 9):
+        inner.write_text(f"constexpr int rate={value};\n")
+        rc, d = eval_json(code, ws, cache)
+        assert rc == 0 and d["stdout"] == str(value), d
+    asset = ws / "payload.txt"
+    code = (
+        'extern "C" const char blob[]; '
+        f'asm(".data\\nblob: .incbin \\"{asset}\\"\\n.byte 0\\n.text"); '
+        'int main(){std::printf("%s",blob);}'
+    )
+    for data in ("AAAA", "BBBB"):
+        asset.write_text(data)
+        rc, d = eval_json(code, ws, cache)
+        assert rc == 0 and d["stdout"] == data, d
+    print("  [ok] transitive header and inline assembly asset changes")
+
+
+def test_diagnostic_retention(ws, cache):
+    code = "int alpha_value=1; int b=alpha_valu;\n" + "\n".join(
+        f"int gamma_{i}=1; int z{i}=gamm_{i};" for i in range(3)
+    )
+    rc, d = eval_json(code, ws, cache, extra=["--max-output-bytes", "1024"])
+    assert rc != 0
+    fixes = [item["fixit"] for item in d["diagnostics"] if item.get("fixit")]
+    assert fixes == ["alpha_value", "gamma_0", "gamma_1", "gamma_2"], d
+
+    warnings = "\n".join(f"int unused_{i};" for i in range(27))
+    rc, d = eval_json(warnings + '\nstd::puts("ran");', ws, cache, extra=["--wall"])
+    assert rc == 0 and "ran" in d["stdout"], d
+    report = Path(d["artifacts"][0]).read_text().splitlines()
+    assert len(d["diagnostics"]) == 26 and len(report) > 25
+    assert f"{len(report)-25} more diagnostics omitted" in d["diagnostics"][-1]["message"]
+
+    header = ws / "bad.hpp"
+    header.write_text("\n" * 11 + 'static_assert(false,"' + "q" * 900 + '");\n')
+    rc, d = eval_json(f'#include "{header}"\nint x=1;', ws, cache, extra=["--max-output-bytes", "1024"])
+    first = d["diagnostics"][0]
+    assert rc != 0 and first["file"] == str(header) and first["line"] == 12, d
+    print("  [ok] complete fixits, diagnostic count and header locations")
+
+
+def test_output_integrity(ws, cache):
+    for mib in (5, 17):
+        code = f'std::printf("%sEND",std::string({mib}*1024*1024,65).c_str());'
+        rc, d = eval_json(code, ws, cache)
+        assert rc == 0, d
+        artifact = Path(d["artifacts"][0]).read_bytes()
+        if mib == 5:
+            assert artifact == b"A" * (5 * 1024**2) + b"END"
+            assert "full stdout" in d["stdout"]
+        else:
+            assert len(artifact) == 16 * 1024**2
+            assert d["stdout_dropped_bytes"] == 1024**2 + 3
+            assert "partial stdout" in d["stdout"] and "full stdout" not in d["stdout"]
+
+    both = 'std::printf("%s",std::string(2000,65).c_str()); std::fprintf(stderr,"%s",std::string(2000,66).c_str());'
+    rc, d = eval_json(both, ws, cache, extra=["--max-output-bytes", "256"])
+    assert rc == 0 and len((d["stdout"] + d["stderr"]).encode()) <= 256, d
+    assert [Path(a).read_text() for a in d["artifacts"]] == ["A" * 2000, "B" * 2000]
+    diagnostic = 'static_assert(false,"' + "a" * 1200 + '");'
+    rc, d = eval_json(diagnostic, ws, cache, extra=["--max-output-bytes", "256"])
+    assert rc != 0 and "a" * 1200 in Path(d["artifacts"][0]).read_text()
+
+    failure = r"""
+std::printf("%s", std::string(17*1024*1024,65).c_str());
+for(int i=0;i<3000;i++) std::fprintf(stderr,"err line %d\n",i);
+return 1;
+"""
+    rc, d = eval_json(failure, ws, cache)
+    assert rc != 0 and "full stderr" in d["stderr"] and not d.get("stderr_dropped_bytes")
+    log = next(Path(a) for a in d["artifacts"] if Path(a).name.startswith("stderr-"))
+    assert log.read_text() == "".join(f"err line {i}\n" for i in range(3000))
+
+    quota = r"""
+auto first = cm::artifact_write("first","a");
+for(int i=1;i<64;i++) cm::artifact_write(std::to_string(i),"x");
+if(cm::artifact_write("first","a") != first) return 2;
+try { cm::artifact_write("extra","x"); return 1; }
+catch(const std::exception& e) { std::printf("%s",e.what()); }
+"""
+    rc, d = eval_json(quota, ws, cache)
+    assert rc == 0 and "64 files" in d["stdout"] and "16777216 bytes" in d["stdout"], d
+
+    code = 'auto p=cm::artifact_write("mine","precious"); std::printf("%s",std::string(16*1024*1024,65).c_str());'
+    rc, d = eval_json(code, ws, cache)
+    assert rc == 0 and "partial stdout" in d["stdout"]
+    directory = Path(d["artifacts"][0]).parent
+    assert next(directory.glob("mine-*.log")).read_text() == "precious"
+    assert sum(f.stat().st_size for f in directory.iterdir() if f.is_file()) <= 16 * 1024**2
+
+    invalid = 'std::printf("%s", std::string(200,255).c_str());'
+    rc, d = eval_json(invalid, ws, cache, extra=["--max-output-bytes", "256"])
+    assert rc == 0 and Path(d["artifacts"][0]).read_bytes() == b"\xff" * 200
+    cells = [diagnostic, both, 'cm::state_put(std::string(1024,65),"x");',
+             'for(int i=0;i<500;++i) std::printf("€");',
+             invalid, ('std::printf("%s",std::string(5000,65).c_str());'
+                       'cm::state_put(std::string(100,(char)0xff),"x");')]
+    requests = [
+        {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+         "params": {"name": "ftlc_eval", "arguments": {"code": code, "max_output_bytes": 256}}}
+        for i, code in enumerate(cells)
+    ]
+    r = run_cli(["mcp"], ws, cache, input_text="".join(json.dumps(q) + "\n" for q in requests))
+    replies = [json.loads(line)["result"] for line in r.stdout.splitlines()]
+    assert len(replies) == len(cells) and replies[0]["isError"], replies
+    assert all(not reply.get("isError") for reply in replies[1:]), replies
+    for reply in replies:
+        text = reply["content"][0]["text"]
+        assert 0 < len(text.encode()) <= 256 and text.endswith("]\n"), text
+    print("  [ok] large artifacts, explicit loss, strict MCP byte limits")
+
+
+def test_search_completeness(ws, cache):
+    for i in range(3):
+        (ws / f"search-{i}.txt").write_text("needle\n")
+    with (ws / "oversize.txt").open("xb") as f:
+        f.write(b"x" * 8192)
+        f.truncate(8 * 1024**2 + 1)
+    with (ws / "oversize.bin").open("xb") as f:
+        f.truncate(8 * 1024**2 + 1)
+    code = """
+cm::SearchInfo info;
+auto files = cm::glob("search-*.txt", 2, &info);
+if (files.size()!=2 || !info.more_matches || info.walk_limited) return 1;
+cm::glob("search-*.txt", 3, &info);
+if (info.truncated()) return 2;
+cm::grep_json("needle", "", "search-*.txt", 2, -1, &info);
+if (!info.more_matches) return 3;
+cm::grep_json("needle", "", "search-*.txt", 3, -1, &info);
+if (info.truncated()) return 4;
+cm::grep_json("needle", "oversize.txt", "", 100, -1, &info);
+if (info.skipped != 1 || !info.truncated() || info.first_skipped != "oversize.txt") return 5;
+cm::grep_json("needle", "oversize.bin", "", 100, -1, &info);
+if (info.truncated() || !info.first_skipped.empty()) return 6;
+cm::grep_json("needle", "oversize.txt");
+cm::glob("search-*.txt", 2);
+cm::grep_json("needle", "", "search-*.txt", 2);
+"""
+    rc, d = eval_json(code, ws, cache)
+    assert rc == 0 and d["stderr"].count("match limit") == 2, d
+    assert 'first="oversize.txt"' in d["stderr"]
+    # One extra path distinguishes a full walk from a clipped one.
+    many = ws / "many"
+    many.mkdir()
+    for i in range(20000):
+        (many / str(i)).touch()
+    rc, d = eval_json('cm::grep_json("x","many","*.absent");', ws, cache)
+    assert rc == 0 and not d["stderr"], d
+    (many / "extra").touch()
+    rc, d = eval_json('cm::glob("*.absent"); cm::grep_json("x","","*.absent");', ws, cache)
+    assert rc == 0 and d["stderr"].count("20000-file limit") == 2, d
+    print("  [ok] search limits, exact fits and walk limits")
 
 
 def main():
@@ -645,6 +831,10 @@ def main():
         test_mcp_stdio(ws, cache)
         test_cleanup_and_sigterm(ws, cache, sock)
         test_hardening_regressions(ws, cache, sock)
+        test_header_changes(ws, cache)
+        test_diagnostic_retention(ws, cache)
+        test_output_integrity(ws, cache)
+        test_search_completeness(ws, cache)
         print("ALL E2E TESTS PASSED")
 
 

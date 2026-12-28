@@ -65,7 +65,8 @@ inline std::string join_path(std::string_view a, std::string_view b) {
     return out;
 }
 
-inline bool read_file(const std::string& path, std::string& out, std::string& err, size_t max_bytes = 64 * 1024 * 1024) {
+inline bool read_file(const std::string& path, std::string& out, std::string& err,
+                      size_t max_bytes = 64 * 1024 * 1024, bool prefix_only = false) {
     // O_NONBLOCK prevents blocking forever on FIFOs/devices before fstat().
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
@@ -97,6 +98,10 @@ inline bool read_file(const std::string& path, std::string& out, std::string& er
             return false;
         }
         if (n == 0) break;
+        if (prefix_only && out.size() + static_cast<size_t>(n) >= max_bytes) {
+            out.append(buf, max_bytes - out.size());
+            break;
+        }
         if (out.size() + static_cast<size_t>(n) > max_bytes) {
             err = "file exceeds max readable size (" + std::to_string(max_bytes) + " bytes)";
             close(fd);
@@ -404,7 +409,19 @@ inline std::string truncate_head_tail(std::string_view text, size_t max_bytes, s
     return out;
 }
 
-inline void evict_artifacts(const std::string& dir, size_t max_files, size_t max_total_bytes) {
+// A cell can write explicit artifacts before the host spills its output.
+// Keep those paths and earlier spills alive until this evaluation finishes.
+struct ArtifactBatch {
+    std::vector<std::string> paths;
+    size_t bytes = 0;
+
+    bool contains(const std::string& path) const {
+        return std::find(paths.begin(), paths.end(), path) != paths.end();
+    }
+};
+
+inline void evict_artifacts(const std::string& dir, size_t max_files, size_t max_total_bytes,
+                            const ArtifactBatch* keep = nullptr) {
     DIR* d = opendir(dir.c_str());
     if (!d) return;
     struct Entry {
@@ -433,6 +450,7 @@ inline void evict_artifacts(const std::string& dir, size_t max_files, size_t max
     size_t count = items.size();
     for (const auto& it : items) {
         if (count <= max_files && total <= max_total_bytes) break;
+        if (keep && keep->contains(it.path)) continue;
         if (unlink(it.path.c_str()) == 0) {
             --count;
             total -= std::min(total, it.size);
@@ -441,11 +459,14 @@ inline void evict_artifacts(const std::string& dir, size_t max_files, size_t max
 }
 
 inline std::string spill_artifact(const std::string& artifact_dir,
+                                  ArtifactBatch& batch,
                                   std::string_view tag,
                                   std::string_view text,
                                   size_t max_files,
                                   size_t max_total_bytes,
-                                  std::string_view ext = "log") {
+                                  std::string_view ext = "log",
+                                  bool* quota_exceeded = nullptr) {
+    if (quota_exceeded) *quota_exceeded = false;
     mkdir_p(artifact_dir);
     std::string safe_ext;
     for (char c : ext) {
@@ -457,10 +478,19 @@ inline std::string spill_artifact(const std::string& artifact_dir,
     if (safe_ext.empty()) safe_ext = "log";
     std::string h = ftl::sha256_hex(text).substr(0, 12);
     std::string path = artifact_dir + "/" + std::string(tag) + "-" + h + "." + safe_ext;
+    bool existing = batch.contains(path);
+    if (!existing && (batch.paths.size() >= max_files || text.size() > max_total_bytes - batch.bytes)) {
+        if (quota_exceeded) *quota_exceeded = true;
+        return "";
+    }
     std::string err;
     if (!write_atomic(path, text, err, 0600)) return "";
-    evict_artifacts(artifact_dir, max_files, max_total_bytes);
-    return path;
+    if (!existing) {
+        batch.paths.push_back(path);
+        batch.bytes += text.size();
+    }
+    evict_artifacts(artifact_dir, max_files, max_total_bytes, &batch);
+    return access(path.c_str(), R_OK) == 0 ? path : "";
 }
 
 inline std::vector<std::string_view> split_segments(std::string_view s) {
@@ -520,20 +550,39 @@ inline bool is_ignored_dir(std::string_view name) {
            name == ".mypy_cache";
 }
 
-inline void walk_files(const std::string& cur,
-                       std::vector<std::string>& out,
-                       size_t max_files = 20000) {
-    if (out.size() >= max_files) return;
+struct WalkStatus {
+    bool limited = false;
+    int64_t skipped = 0;
+    std::string first_skipped;
+
+    void skip(const std::string& path) {
+        if (++skipped == 1) first_skipped = path;
+    }
+};
+
+inline void walk_files(const std::string& cur, std::vector<std::string>& out, WalkStatus& status) {
     DIR* d = opendir(cur.c_str());
-    if (!d) return;
+    if (!d) {
+        status.skip(cur);
+        return;
+    }
     std::vector<std::string> dirs;
     std::vector<std::string> files;
-    while (struct dirent* e = readdir(d)) {
+    for (;;) {
+        errno = 0;
+        struct dirent* e = readdir(d);
+        if (!e) {
+            if (errno) status.skip(cur);
+            break;
+        }
         std::string_view name(e->d_name);
         if (name == "." || name == "..") continue;
         std::string full = cur + "/" + std::string(name);
         struct stat st {};
-        if (lstat(full.c_str(), &st) != 0) continue;
+        if (lstat(full.c_str(), &st) != 0) {
+            status.skip(full);
+            continue;
+        }
         if (S_ISDIR(st.st_mode)) {
             if (!is_ignored_dir(name)) dirs.push_back(std::move(full));
         } else if (S_ISREG(st.st_mode)) {
@@ -543,13 +592,16 @@ inline void walk_files(const std::string& cur,
     closedir(d);
     std::sort(files.begin(), files.end());
     for (auto& f : files) {
-        if (out.size() >= max_files) return;
+        if (out.size() >= 20000) {
+            status.limited = true;
+            return;
+        }
         out.push_back(std::move(f));
     }
     std::sort(dirs.begin(), dirs.end());
     for (const auto& sub : dirs) {
-        if (out.size() >= max_files) return;
-        walk_files(sub, out, max_files);
+        walk_files(sub, out, status);
+        if (status.limited) return;
     }
 }
 

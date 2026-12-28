@@ -24,12 +24,9 @@ inline std::string build_eval_description(const Config& cfg) {
     if (cfg.hashline != HashlineMode::Off) {
         d += "cm::patch_lines(path, {{op, anchor, end, content}}), ";
     }
-    d += "cm::glob(pattern, limit=200), ";
-    if (cfg.hashline != HashlineMode::Off) {
-        d += "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100, hashed=-1), ";
-    } else {
-        d += "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100), ";
-    }
+    d += "cm::glob(pattern, limit=200, info=nullptr), ";
+    d += "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100, hashed=-1, info=nullptr), ";
+    d += "pass cm::SearchInfo* for info->truncated() or check stderr for incomplete searches, ";
     if (cfg.allow_shell) {
         d += "cm::sh(cmd, cwd=\"\", timeout_ms=0), ";
     }

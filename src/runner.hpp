@@ -44,6 +44,20 @@ struct Diagnostic {
     std::string fixit;
     bool fix_applies = false;
 
+    std::string render() const {
+        std::string out;
+        if (line > 0) {
+            out = file.empty() ? "line " : file + ":";
+            out += std::to_string(line) + ":" + std::to_string(col) + ": ";
+        }
+        out += severity + ": " + message;
+        if (!label.empty()) out += " (" + label + ")";
+        if (!fixit.empty()) out += " [fix: " + fixit + "]";
+        out.push_back('\n');
+        json::repair_utf8(out);
+        return out;
+    }
+
     json::Value to_json() const {
         json::Value o = json::Value::object();
         o.set("severity", severity);
@@ -93,6 +107,9 @@ struct EvalResponse {
     std::vector<std::string> state_del;
     size_t state_total = 0;
     size_t defs_bytes = 0;
+    size_t text_limit = 0;
+    size_t dropped_out = 0;
+    size_t dropped_err = 0;
 
     json::Value to_json() const {
         json::Value o = json::Value::object();
@@ -109,6 +126,9 @@ struct EvalResponse {
         o.set("total_ms", total_ms);
         o.set("stdout", stdout_text);
         o.set("stderr", stderr_text);
+        o.set("max_output_bytes", static_cast<int64_t>(text_limit));
+        if (dropped_out) o.set("stdout_dropped_bytes", static_cast<int64_t>(dropped_out));
+        if (dropped_err) o.set("stderr_dropped_bytes", static_cast<int64_t>(dropped_err));
         if (!error.empty()) o.set("error", error);
         if (!diagnostics.empty()) {
             json::Value ds = json::Value::array();
@@ -150,6 +170,9 @@ struct EvalResponse {
         r.total_ms = v.int_or("total_ms");
         r.stdout_text = std::string(v.str_or("stdout"));
         r.stderr_text = std::string(v.str_or("stderr"));
+        r.text_limit = static_cast<size_t>(v.int_or("max_output_bytes"));
+        r.dropped_out = static_cast<size_t>(v.int_or("stdout_dropped_bytes"));
+        r.dropped_err = static_cast<size_t>(v.int_or("stderr_dropped_bytes"));
         r.error = std::string(v.str_or("error"));
         if (const auto* ds = v.get("diagnostics"); ds && ds->is_array()) {
             for (const auto& item : ds->arr) {
@@ -196,24 +219,21 @@ struct EvalResponse {
             out += "[stderr]\n" + stderr_text;
             if (out.back() != '\n') out.push_back('\n');
         }
-        if (!diagnostics.empty()) {
-            for (const auto& d : diagnostics) {
-                if (!d.file.empty() && d.line > 0) {
-                    out += d.file + ":" + std::to_string(d.line) + ":" + std::to_string(d.col) + ": ";
-                } else if (d.line > 0) {
-                    out += "line " + std::to_string(d.line) + ":" + std::to_string(d.col) + ": ";
-                }
-                out += d.severity + ": " + d.message;
-                if (!d.label.empty()) out += " (" + d.label + ")";
-                if (!d.fixit.empty()) out += " [fix: " + d.fixit + "]";
-                out.push_back('\n');
-            }
-        }
+        for (const auto& d : diagnostics) out += d.render();
         if (!error.empty()) {
             out += "[error] " + error + "\n";
         }
-        // Single compact status footer with delta-only state info.
-        out += "[";
+        auto footer = format_footer();
+        json::repair_utf8(out);
+        if (text_limit && out.size() + footer.size() > text_limit) {
+            size_t omitted = 0;
+            out = fs::truncate_head_tail(out, text_limit - footer.size(), omitted);
+        }
+        return out + footer;
+    }
+
+    std::string format_footer() const {
+        std::string out = "[";
         if (timed_out) out += "timeout";
         else if (compile_failed) out += "compile-err";
         else if (diff_opt_mismatch) out += "diff-opt-mismatch";
@@ -223,6 +243,8 @@ struct EvalResponse {
         if (cache_hit) out += "hit ";
         else out += "compile " + std::to_string(compile_ms) + "ms ";
         out += "run " + std::to_string(run_ms) + "ms";
+        if (dropped_out) out += " | stdout lost " + std::to_string(dropped_out) + "B";
+        if (dropped_err) out += " | stderr lost " + std::to_string(dropped_err) + "B";
         if (!state_set.empty() || !state_del.empty()) {
             out += " | state";
             if (!state_set.empty()) {
@@ -241,6 +263,11 @@ struct EvalResponse {
             }
         }
         out += "]\n";
+        json::repair_utf8(out);
+        if (text_limit && out.size() > text_limit / 2) {
+            size_t omitted = 0;
+            return fs::truncate_head_tail(out, text_limit / 2, omitted);
+        }
         return out;
     }
 };
@@ -493,11 +520,15 @@ public:
     explicit EvalEngine(Config cfg) : cfg_(std::move(cfg)), tools_(cfg_) {
         fs::mkdir_p(cfg_.runtime_dir);
         fs::mkdir_p(cfg_.cache_dir);
-        prelude_path_ = cfg_.runtime_dir + "/cm_prelude.hpp";
         prelude_hash_ = ftl::sha256_hex(kPreludeHeader);
+        // Quoted includes search the source directory first. Isolate both
+        // files so an older daemon can keep using its own prelude.
+        source_dir_ = cfg_.runtime_dir + "/src-" + prelude_hash_.substr(0, 24);
+        fs::mkdir_p(source_dir_);
+        std::string prelude_path = source_dir_ + "/cm_prelude.hpp";
         std::string existing, err;
-        if (!fs::read_file(prelude_path_, existing, err) || existing != kPreludeHeader) {
-            fs::write_atomic(prelude_path_, kPreludeHeader, err);
+        if (!fs::read_file(prelude_path, existing, err) || existing != kPreludeHeader) {
+            fs::write_atomic(prelude_path, kPreludeHeader, err);
         }
         // Query FTLC version once for build cache keying; fall back to bin path + stat.
         auto vr = proc::run({cfg_.ftlc_bin, "--version"}, cfg_.workspace, filter_env(cfg_.allow_env), 5000);
@@ -571,6 +602,8 @@ public:
     EvalResponse eval(const EvalRequest& req) {
         auto total_t0 = std::chrono::steady_clock::now();
         EvalResponse resp;
+        tools_.artifacts() = {};
+        resp.text_limit = req.max_output_bytes >= 256 ? req.max_output_bytes : cfg_.max_output_bytes;
         resp.session = req.session.empty() ? "default" : req.session;
         resp.opt = normalize_opt(req.opt.empty() ? cfg_.default_opt : req.opt);
         int64_t timeout_ms = req.timeout_ms > 0 ? req.timeout_ms : cfg_.timeout_ms;
@@ -593,12 +626,17 @@ public:
                                 prelude_hash_ + "\n" + src;
         std::string key = ftl::sha256_hex(key_input).substr(0, 24);
         uint64_t src_id = ++sock_seq_;
-        std::string src_path = cfg_.runtime_dir + "/cell-" + key + "-" + std::to_string(getpid()) + "-" +
+        std::string src_path = source_dir_ + "/cell-" + key + "-" + std::to_string(getpid()) + "-" +
                                std::to_string(src_id) + ".cpp";
         std::string bin_path = cfg_.cache_dir + "/cell-" + key;
 
-        // Disable binary cache hits when --wall is requested so compiler warnings are never suppressed.
-        bool use_cache = req.cache && cfg_.cache_enabled && !req.diff_opt && !req.extra_check;
+        // FTLC supplies no dependency manifest. Even a macro or conditional can
+        // pull in a changed header. Check user inputs, not our hashed prelude.
+        auto may_preprocess = [](std::string_view s) {
+            return s.contains('#') || s.contains("%:") || s.contains("%\\") || s.contains(".incbin");
+        };
+        bool use_cache = req.cache && cfg_.cache_enabled && !req.diff_opt && !req.extra_check &&
+                         !may_preprocess(req.code) && !may_preprocess(defs);
         std::string env_err;
 
         // Handle --diff-opt (compile & compare -O0 vs -O<opt> via FTLC).
@@ -625,7 +663,7 @@ public:
             });
             std::vector<std::string> argv = {
                 cfg_.ftlc_bin, "--diff-opt", "--diagnostics-format=json",
-                "-O" + resp.opt, "-I", cfg_.runtime_dir,
+                "-O" + resp.opt, "-I", source_dir_,
             };
             if (req.extra_check) argv.push_back("-Wall");
             if (req.ubsan) argv.push_back("-fsanitize=undefined");
@@ -634,7 +672,9 @@ public:
                 argv.push_back("--");
                 for (const auto& a : req.args) argv.push_back(a);
             }
-            auto dr = proc::run(argv, cfg_.workspace, envp, timeout_ms * 2 + 5000);
+            auto dr = proc::run(argv, cfg_.workspace, envp, timeout_ms * 2 + 5000, cfg_.max_artifact_total_bytes);
+            resp.dropped_out = dr.dropped_out;
+            resp.dropped_err = dr.dropped_err;
             lb.stop();
             unlink(src_path.c_str());
             resp.run_ms = dr.elapsed_ms;
@@ -657,7 +697,7 @@ public:
                 if (!resp.diff_opt_mismatch && has_err_diag) resp.compile_failed = true;
             }
             resp.ok = dr.ok();
-            apply_state_and_budget(resp, state, req.max_output_bytes);
+            apply_state_and_budget(resp, state);
             finalize_total(resp, total_t0);
             return resp;
         }
@@ -681,7 +721,7 @@ public:
                 cfg_.ftlc_bin,
                 "-O" + resp.opt,
                 "--diagnostics-format=json",
-                "-I", cfg_.runtime_dir,
+                "-I", source_dir_,
             };
             if (req.extra_check) argv.push_back("-Wall");
             if (req.ubsan) argv.push_back("-fsanitize=undefined");
@@ -691,6 +731,7 @@ public:
 
             auto envp = filter_env(cfg_.allow_env);
             auto cr = proc::run(argv, cfg_.workspace, envp, std::max<int64_t>(timeout_ms, 60000));
+            resp.dropped_err = cr.dropped_err;
             unlink(src_path.c_str());
             resp.compile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - comp_t0)
@@ -704,7 +745,7 @@ public:
                 if (resp.diagnostics.empty() && !cr.err.empty()) {
                     resp.stderr_text = fs::clean_terminal_output(cr.err);
                 }
-                apply_state_and_budget(resp, state, req.max_output_bytes);
+                apply_state_and_budget(resp, state);
                 finalize_total(resp, total_t0);
                 return resp;
             }
@@ -740,7 +781,9 @@ public:
         run_argv.push_back(bin_path);
         for (const auto& a : req.args) run_argv.push_back(a);
 
-        auto rr = proc::run(run_argv, cfg_.workspace, envp, timeout_ms);
+        auto rr = proc::run(run_argv, cfg_.workspace, envp, timeout_ms, cfg_.max_artifact_total_bytes);
+        resp.dropped_out = rr.dropped_out;
+        resp.dropped_err += rr.dropped_err;
         lb.stop();
         if (!use_cache) unlink(bin_path.c_str());
 
@@ -754,7 +797,7 @@ public:
             resp.error = "execution timed out after " + std::to_string(timeout_ms) + "ms";
         }
 
-        apply_state_and_budget(resp, state, req.max_output_bytes);
+        apply_state_and_budget(resp, state);
         finalize_total(resp, total_t0);
         return resp;
     }
@@ -762,7 +805,7 @@ public:
 private:
     Config cfg_;
     ToolHost tools_;
-    std::string prelude_path_;
+    std::string source_dir_;
     std::string prelude_hash_;
     std::string ftlc_version_;
     std::mutex sessions_mu_;
@@ -1048,64 +1091,152 @@ private:
     }
 
     // Strict total output budget across diagnostics, stdout, stderr, and error text.
-    void apply_state_and_budget(EvalResponse& resp, SessionState& state, size_t max_bytes_override = 0) {
+    void apply_state_and_budget(EvalResponse& resp, SessionState& state) {
         StateDelta delta = state.take_delta();
         resp.state_set = std::move(delta.set_keys);
         resp.state_del = std::move(delta.del_keys);
         resp.state_total = state.kv_count();
 
-        size_t total_limit = (max_bytes_override >= 256) ? max_bytes_override : cfg_.max_output_bytes;
-        size_t diag_budget = total_limit / 2;
-        size_t diag_bytes = 0;
-        size_t keep_diags = 0;
-        for (const auto& d : resp.diagnostics) {
-            size_t sz = d.file.size() + d.severity.size() + d.message.size() + d.label.size() + d.fixit.size() + 24;
-            if (keep_diags >= 25 || (keep_diags > 0 && diag_bytes + sz > diag_budget)) break;
-            diag_bytes += sz;
-            ++keep_diags;
-        }
-        if (keep_diags < resp.diagnostics.size()) {
-            size_t dropped = resp.diagnostics.size() - keep_diags;
-            resp.diagnostics.resize(keep_diags);
-            Diagnostic more;
-            more.severity = "note";
-            more.message = std::to_string(dropped) + " more diagnostics omitted";
-            diag_bytes += more.message.size() + 16;
-            resp.diagnostics.push_back(std::move(more));
-        }
-
-        size_t remaining = (diag_bytes < total_limit) ? (total_limit - diag_bytes) : 0;
-
-        auto cap_field = [&](std::string& field, std::string_view tag, size_t budget) {
-            if (field.size() <= budget) return;
-            std::string art = fs::spill_artifact(
-                tools_.artifact_dir(), tag, field, cfg_.max_artifacts, cfg_.max_artifact_total_bytes);
-            std::string trailer;
-            if (!art.empty()) {
-                resp.artifacts.push_back(art);
-                trailer = "\n[full " + std::string(tag) + ": " + art + "]";
-            }
-            size_t slice_budget = (trailer.size() < budget) ? (budget - trailer.size()) : 0;
-            size_t omitted = 0;
-            field = fs::truncate_head_tail(field, slice_budget, omitted) + trailer;
+        auto& batch = tools_.artifacts();
+        auto spill = [&](std::string_view tag, std::string_view text) {
+            if (text.empty()) return std::string{};
+            auto path = fs::spill_artifact(tools_.artifact_dir(), batch, tag, text,
+                                           cfg_.max_artifacts, cfg_.max_artifact_total_bytes);
+            if (!path.empty()) resp.artifacts.push_back(path);
+            return path;
         };
 
-        size_t err_cap = std::min<size_t>(2048, remaining / 4);
-        if (resp.error.size() > err_cap) {
-            cap_field(resp.error, "error", err_cap);
-        }
-        remaining = (resp.error.size() < remaining) ? (remaining - resp.error.size()) : 0;
+        // Size what the user sees, not the JSON serialization of each fixit.
+        size_t remaining = resp.text_limit - resp.format_footer().size();
+        if (!resp.stdout_text.empty()) remaining -= 1;
+        if (!resp.stderr_text.empty()) remaining -= 10;
+        if (!resp.error.empty()) remaining -= 9;
+        auto& ds = resp.diagnostics;
+        size_t diag_budget = remaining;
+        if (!resp.stdout_text.empty() || !resp.stderr_text.empty() || !resp.error.empty())
+            diag_budget /= 2;
+        size_t diag_bytes = 0;
+        for (const auto& d : ds) diag_bytes += d.render().size();
+        if (ds.size() > 25 || diag_bytes > diag_budget) {
+            std::string report;
+            for (const auto& d : ds) report += json::dump(d.to_json()) + "\n";
+            auto path = spill("diagnostics", report);
+            std::stable_partition(ds.begin(), ds.end(), [](const Diagnostic& d) {
+                return d.severity == "error" || d.severity == "fatal";
+            });
 
-        size_t out_budget = resp.stderr_text.empty() ? remaining : (remaining * 2) / 3;
-        size_t err_budget = remaining > out_budget ? remaining - out_budget : remaining / 3;
-        if (resp.stdout_text.size() <= out_budget && resp.stderr_text.size() > err_budget) {
-            err_budget = remaining - resp.stdout_text.size();
-        } else if (resp.stderr_text.size() <= err_budget && resp.stdout_text.size() > out_budget) {
-            out_budget = remaining - resp.stderr_text.size();
+            // Preserve complete fixits. Only shorten a single oversized message,
+            // retaining its source location and referring to the original report.
+            auto omission_note = [&](size_t n) {
+                Diagnostic note;
+                note.severity = "note";
+                if (n) note.message = std::to_string(n) + " more diagnostics omitted";
+                if (!path.empty()) {
+                    std::string label = note.message.empty() ? "full diagnostic" : note.message;
+                    if (label.size() + path.size() + 64 <= diag_budget)
+                        note.message = label + " [" + path + "]";
+                    else if (label.size() + 90 <= diag_budget)
+                        note.message = label + " [" + path.substr(path.rfind('/') + 1) + "]";
+                }
+                return note;
+            };
+            const auto reserved_note = omission_note(ds.size() - 1);
+            size_t reserve = reserved_note.message.empty() ? 0 : reserved_note.render().size();
+            size_t room = diag_budget > reserve ? diag_budget - reserve : 0;
+            size_t keep = 0;
+            diag_bytes = 0;
+            while (keep < ds.size() && keep < 25) {
+                size_t len = ds[keep].render().size();
+                if (diag_bytes + len > room) break;
+                diag_bytes += len;
+                ++keep;
+            }
+            size_t count = ds.size();
+            if (!keep) {
+                auto& first = ds.front();
+                first.label.clear();
+                first.fixit.clear();
+                first.fix_applies = false;
+                auto msg = std::move(first.message);
+                first.message = "[truncated]";
+                size_t overhead = first.render().size();
+                size_t omitted = 0;
+                if (room > overhead)
+                    first.message = fs::truncate_head_tail(msg, room - overhead, omitted) + first.message;
+                diag_bytes = first.render().size();
+                keep = 1;
+            }
+            ds.resize(keep);
+            auto note = omission_note(count - keep);
+            if (!note.message.empty()) {
+                diag_bytes += note.render().size();
+                ds.push_back(std::move(note));
+            }
         }
+        remaining -= std::min(remaining, diag_bytes);
 
-        cap_field(resp.stdout_text, "stdout", out_budget);
-        cap_field(resp.stderr_text, "stderr", err_budget);
+        // Reserve storage for stderr before stdout. Size the preview after
+        // UTF-8 repair, but always spill the original captured bytes.
+        auto cap_field = [&](std::string& field, std::string_view tag, size_t budget,
+                             size_t storage, size_t& lost) {
+            if (field.size() <= budget) {
+                std::string clean = field;
+                json::repair_utf8(clean);
+                if (clean.size() <= budget) {
+                    field = std::move(clean);
+                    return;
+                }
+            }
+            size_t saved = std::min(storage, field.size());
+            auto path = spill(tag, std::string_view(field).substr(0, saved));
+            if (path.empty()) saved = 0;
+            std::string trailer;
+            if (saved) {
+                trailer = (lost || saved < field.size()) ? "\n[partial " : "\n[full ";
+                trailer += std::string(tag) + ": " + path + "]";
+            } else {
+                trailer = "\n[truncated: no artifact]";
+            }
+            if (trailer.size() > budget && saved)
+                trailer = "\n[" + path.substr(path.rfind('/') + 1) + "]";
+            if (trailer.size() > budget) trailer = "[truncated]";
+            if (trailer.size() > budget) trailer.clear();
+            size_t room = budget - trailer.size();
+            size_t omitted = 0;
+            std::string_view visible(field);
+            if (saved < field.size()) visible.remove_prefix(saved);
+            auto preview = fs::truncate_head_tail(visible, room, omitted);
+            if (saved < field.size()) lost += omitted;
+            json::repair_utf8(preview);
+            field = fs::truncate_head_tail(preview, room, omitted) + trailer;
+        };
+
+        auto available = [&]() {
+            return batch.paths.size() >= cfg_.max_artifacts ? size_t{0} :
+                   cfg_.max_artifact_total_bytes - batch.bytes;
+        };
+        size_t error_lost = 0;
+        cap_field(resp.error, "error", remaining / 4, available(), error_lost);
+        remaining -= resp.error.size();
+        // Leave space for the loss counts even if both captures fit individually.
+        if (resp.stdout_text.size() + resp.stderr_text.size() > available())
+            remaining -= std::min(remaining, size_t{48});
+        size_t err_budget = resp.stderr_text.empty() ? 0 : remaining / 3;
+        size_t reserve = resp.stderr_text.size();
+        if (reserve <= err_budget) {
+            auto clean = resp.stderr_text;
+            json::repair_utf8(clean);
+            if (clean.size() <= err_budget) {
+                err_budget = clean.size();
+                reserve = 0;
+            }
+        }
+        size_t storage = available();
+        if (reserve && batch.paths.size() + 1 >= cfg_.max_artifacts) storage = 0;
+        cap_field(resp.stdout_text, "stdout", remaining - err_budget,
+                  storage - std::min(storage, reserve), resp.dropped_out);
+        cap_field(resp.stderr_text, "stderr", remaining - resp.stdout_text.size(),
+                  available(), resp.dropped_err);
     }
 
     static void finalize_total(EvalResponse& resp, std::chrono::steady_clock::time_point t0) {

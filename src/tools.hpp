@@ -8,7 +8,6 @@
 #include <mutex>
 #include <optional>
 #include <regex>
-#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -32,9 +31,8 @@ class SessionState {
 public:
     void put(const std::string& key, const std::string& value) {
         std::lock_guard<std::mutex> lk(mu_);
+        existed_.try_emplace(key, kv_.contains(key));
         kv_[key] = value;
-        dirty_set_.insert(key);
-        dirty_del_.erase(key);
     }
 
     std::optional<std::string> get(const std::string& key) const {
@@ -48,10 +46,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         auto it = kv_.find(key);
         if (it == kv_.end()) return false;
+        existed_.try_emplace(key, true);
         kv_.erase(it);
-        if (dirty_set_.erase(key) == 0) {
-            dirty_del_.insert(key);
-        }
         return true;
     }
 
@@ -74,18 +70,18 @@ public:
     StateDelta take_delta() {
         std::lock_guard<std::mutex> lk(mu_);
         StateDelta d;
-        d.set_keys.assign(dirty_set_.begin(), dirty_set_.end());
-        d.del_keys.assign(dirty_del_.begin(), dirty_del_.end());
-        dirty_set_.clear();
-        dirty_del_.clear();
+        for (const auto& [key, was_present] : existed_) {
+            if (kv_.contains(key)) d.set_keys.push_back(key);
+            else if (was_present) d.del_keys.push_back(key);
+        }
+        existed_.clear();
         return d;
     }
 
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         kv_.clear();
-        dirty_set_.clear();
-        dirty_del_.clear();
+        existed_.clear();
         defs_.clear();
     }
 
@@ -114,8 +110,8 @@ public:
 private:
     mutable std::mutex mu_;
     std::map<std::string, std::string> kv_;
-    std::set<std::string> dirty_set_;
-    std::set<std::string> dirty_del_;
+    // Presence before the first mutation in the current evaluation.
+    std::map<std::string, bool> existed_;
     std::string defs_;
 };
 
@@ -128,6 +124,8 @@ public:
 
     const std::string& artifact_dir() const { return artifact_dir_; }
     const Config& config() const { return cfg_; }
+    // The engine accesses this only before starting or after joining the RPC threads.
+    fs::ArtifactBatch& artifacts() { return artifacts_; }
 
     json::Value call(std::string_view name,
                      const json::Value& args,
@@ -167,9 +165,10 @@ public:
             add("patch_lines", "cm::patch_lines(path, ops)",
                 "Atomic bottom-up hash-verified line edits using line:hh anchors.");
         }
-        add("glob", "cm::glob(pattern, limit=200)", "List workspace files matching glob pattern.");
-        add("grep_json", "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100, hashed=-1)",
-            "Regex search with per-line length cap (returns JSON array string).");
+        add("glob", "cm::glob(pattern, limit=200, info=nullptr)",
+            "List matching files. Pass cm::SearchInfo* to inspect truncated() instead of stderr warnings.");
+        add("grep_json", "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100, hashed=-1, info=nullptr)",
+            "Regex search returning a JSON array. Pass cm::SearchInfo* to inspect truncated().");
         if (cfg_.allow_shell) {
             add("sh", "cm::sh(cmd, cwd=\"\", timeout_ms=0)",
                 "Run shell command in workspace with scrubbed env; returns {code, ok, timed_out, elapsed_ms, stdout_str, stderr_str}.");
@@ -187,6 +186,8 @@ public:
 private:
     Config cfg_;
     std::string artifact_dir_;
+    mutable std::mutex artifact_mutex_;
+    mutable fs::ArtifactBatch artifacts_;
 
     static json::Value ok_obj(json::Value data) {
         json::Value r = json::Value::object();
@@ -518,21 +519,32 @@ private:
         return ok_obj(std::move(d));
     }
 
+    json::Value search_result(json::Value items, const fs::WalkStatus& walk, bool more) const {
+        json::Value result = ok_obj(std::move(items));
+        result.set("more_matches", more);
+        result.set("walk_limited", walk.limited);
+        result.set("skipped", walk.skipped);
+        if (walk.skipped) result.set("first_skipped", fs::rel_path(cfg_.workspace, walk.first_skipped));
+        return result;
+    }
+
     json::Value tool_glob(const json::Value& args, std::atomic<bool>* cancel = nullptr) const {
         std::string_view pattern = args.str_or("pattern");
         int64_t limit = std::max<int64_t>(1, args.int_or("limit", 200));
         std::vector<std::string> files;
-        fs::walk_files(cfg_.workspace, files, 20000);
+        fs::WalkStatus walk;
+        fs::walk_files(cfg_.workspace, files, walk);
         json::Value out = json::Value::array();
         for (const auto& abs : files) {
             if (cancel && cancel->load(std::memory_order_relaxed)) return err_obj("cancelled");
             std::string rel = fs::rel_path(cfg_.workspace, abs);
             if (pattern.empty() || fs::match_glob(pattern, rel)) {
+                if (static_cast<int64_t>(out.arr.size()) >= limit)
+                    return search_result(std::move(out), walk, true);
                 out.push(json::Value(std::move(rel)));
-                if (static_cast<int64_t>(out.arr.size()) >= limit) break;
             }
         }
-        return ok_obj(std::move(out));
+        return search_result(std::move(out), walk, false);
     }
 
     json::Value tool_grep(const json::Value& args, std::atomic<bool>* cancel = nullptr) const {
@@ -555,6 +567,7 @@ private:
         }
 
         std::vector<std::string> files;
+        fs::WalkStatus walk;
         if (!sub_path.empty()) {
             std::string abs;
             if (!fs::resolve_existing_confined(cfg_.workspace, artifact_dir_, sub_path, true, abs, err)) {
@@ -564,22 +577,33 @@ private:
             if (stat(abs.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
                 files.push_back(std::move(abs));
             } else {
-                fs::walk_files(abs, files, 20000);
+                fs::walk_files(abs, files, walk);
             }
         } else {
-            fs::walk_files(cfg_.workspace, files, 20000);
+            fs::walk_files(cfg_.workspace, files, walk);
         }
 
         json::Value matches = json::Value::array();
-        bool truncated_hits = false;
         for (const auto& abs : files) {
             if (cancel && cancel->load(std::memory_order_relaxed)) return err_obj("cancelled");
             std::string rel = fs::rel_path(cfg_.workspace, abs);
             if (!glob_pat.empty() && !fs::match_glob(glob_pat, rel)) continue;
             struct stat st {};
-            if (stat(abs.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 8 * 1024 * 1024) continue;
             std::string content;
-            if (!fs::read_file(abs, content, err, 8 * 1024 * 1024)) continue;
+            if (stat(abs.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                walk.skip(abs);
+                continue;
+            }
+            constexpr size_t max_input = 8 * 1024 * 1024;
+            if (st.st_size > static_cast<int64_t>(max_input)) {
+                if (!fs::read_file(abs, content, err, 8192, true) || !content.contains('\0'))
+                    walk.skip(abs);
+                continue;
+            }
+            if (!fs::read_file(abs, content, err, max_input)) {
+                walk.skip(abs);
+                continue;
+            }
             if (content.contains('\0')) continue;  // skip binary files
 
             auto lines = fs::split_lines_keep(content);
@@ -595,6 +619,8 @@ private:
                     return err_obj(std::string("regex match error: ") + e.what());
                 }
                 if (matched) {
+                    if (static_cast<int64_t>(matches.arr.size()) >= limit)
+                        return search_result(std::move(matches), walk, true);
                     json::Value m = json::Value::object();
                     m.set("file", rel);
                     m.set("line", static_cast<int64_t>(i + 1));
@@ -609,15 +635,10 @@ private:
                         m.set("text", std::string(line));
                     }
                     matches.push(std::move(m));
-                    if (static_cast<int64_t>(matches.arr.size()) >= limit) {
-                        truncated_hits = true;
-                        break;
-                    }
                 }
             }
-            if (truncated_hits) break;
         }
-        return ok_obj(std::move(matches));
+        return search_result(std::move(matches), walk, false);
     }
 
     json::Value tool_sh(const json::Value& args, std::atomic<bool>* cancel = nullptr) const {
@@ -636,6 +657,8 @@ private:
         if (tmo <= 0) tmo = cfg_.timeout_ms;
         auto envp = filter_env(cfg_.allow_env);
         auto r = proc::run({"/bin/sh", "-c", std::string(cmd)}, cwd, envp, tmo, 4 * 1024 * 1024, cancel);
+        if (r.dropped_out) r.out += "\n[stdout truncated: " + std::to_string(r.dropped_out) + " bytes discarded]";
+        if (r.dropped_err) r.err += "\n[stderr truncated: " + std::to_string(r.dropped_err) + " bytes discarded]";
 
         json::Value d = json::Value::object();
         d.set("code", r.exit_code);
@@ -660,8 +683,15 @@ private:
         }
         if (safe_tag.empty()) safe_tag = "data";
         if (safe_tag.size() > 64) safe_tag.resize(64);
-        std::string path =
-            fs::spill_artifact(artifact_dir_, safe_tag, cv->s, cfg_.max_artifacts, cfg_.max_artifact_total_bytes, ext);
+        std::lock_guard<std::mutex> lock(artifact_mutex_);
+        bool quota_exceeded = false;
+        std::string path = fs::spill_artifact(artifact_dir_, artifacts_, safe_tag, cv->s,
+                                              cfg_.max_artifacts, cfg_.max_artifact_total_bytes,
+                                              ext, &quota_exceeded);
+        if (quota_exceeded)
+            return err_obj("artifact_write exceeds per-evaluation limit of " +
+                           std::to_string(cfg_.max_artifacts) + " files or " +
+                           std::to_string(cfg_.max_artifact_total_bytes) + " bytes");
         if (path.empty()) return err_obj("failed to write artifact in " + artifact_dir_);
         json::Value d = json::Value::object();
         d.set("path", path);

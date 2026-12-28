@@ -11,11 +11,11 @@ A **fast C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/
 Instead of serial JSON tool calls (`grep` → `read` → `edit` → `sh`) or cold-starting an interpreter on every turn, agents run one fast C++23 cell:
 
 - **Code Mode batching:** Orchestrate searches, edits, shell commands, and heavy numeric computation inside one C++23 cell instead of burning serial JSON tool turns.
-- **Native speed + content-addressed caching:** Cold `-O3` cell compile+run takes tens of milliseconds; cached re-runs execute the binary directly in ~1–2 ms. `cm::parallel(...)` fans out work across real `std::thread`s with no GIL.
+- **Native speed + content-addressed caching:** Cold `-O3` cell compile+run takes tens of milliseconds. Cache hits typically take ~1–2 ms. Cells with includes recompile on every call. See [cache and output limits](#cache-and-output-limits).
 - **Cross-cell persistence (without `dlopen`):** Because FTLC emits static executables only, sessions persist data in a host-side KV store (`cm::state_put` / `state_get` / `state_del` / `state_keys`) and shared structs/helpers via `ftlc_def`.
 - **Context-first by design:**
   - MCP responses emit compact `content[0].text` only (no duplicate `structuredContent` JSON unless `--mcp-structured` is set).
-  - Single **total** output budget (`--max-output-bytes`, default 16 KiB) shared across diagnostics, `error`, `stdout`, and `stderr`, with line-boundary head+tail spilling to FIFO (oldest-written) evicted artifact files.
+  - A single output budget (`--max-output-bytes`, default 16 KiB) covers rendered evaluation text, including diagnostics, artifact references and the status footer. JSON framing and optional structured metadata are outside that budget.
   - Automatic ANSI escape stripping and `\r` progress-bar collapsing.
   - Per-line length cap on `grep` (default 300 chars) so minified files can't blow up context.
   - Delta-only `state` footer (`state +k1 -k2`) instead of repeating all keys every turn.
@@ -23,6 +23,12 @@ Instead of serial JSON tool calls (`grep` → `read` → `edit` → `sh`) or col
 - **Zero sleep-poll loops:** Uses `poll()` on non-blocking pipes and wake pipes everywhere, with process-group `SIGINT` → `SIGKILL` timeout escalation.
 
 ## Quickstart
+
+### Companion skill for coding agents
+
+The [FTLC Code Mode skill](skills/ftlc-code-mode/SKILL.md) shows agents how to batch searches, spot incomplete results, keep output small and reuse session state. Copy or symlink the entire `skills/ftlc-code-mode` directory into your agent’s skills directory, then reload skills. Build the runtime below and configure MCP or use the CLI.
+
+Try asking your agent to “Use ftlc-code-mode to count how many headers under src mention SearchInfo, then show where it’s defined.”
 
 ### Build
 
@@ -76,14 +82,38 @@ Automatically included in every cell:
 | `cm::write(path, content)` | Atomic workspace file write. |
 | `cm::edit(path, old, new, replace_all=false)` | Exact string replacement (rejects missing/ambiguous targets). |
 | `cm::patch_lines(path, ops)` | Atomic bottom-up hash-verified line edits (rejects stale anchors with `±3` lines of fresh context). |
-| `cm::glob(pattern, limit=200)` | Globstar (`**`) file listing skipping `.git`, `target`, `node_modules`, `.venv`, etc. |
-| `cm::grep_json(pattern, path="", glob="", limit=100, hashed=-1)` | Regex search with per-line length cap. |
+| `cm::glob(pattern, limit=200, info=nullptr)` | Globstar (`**`) file listing skipping `.git`, `target`, `node_modules`, `.venv`, etc. |
+| `cm::grep_json(pattern, path="", glob="", limit=100, hashed=-1, info=nullptr)` | Regex search with per-line length cap. |
 | `cm::sh(cmd, cwd="", timeout_ms=0)` | Scrubbed-env shell command returning `{code, ok, timed_out, elapsed_ms, stdout_str, stderr_str}`. |
 | `cm::state_get/put/del/keys` | Host-persisted cross-cell KV store. |
 | `cm::artifact_write(tag, content, ext="log")` | Persist large data or visualizations (e.g. `"svg"`, `"html"`, `"csv"`) to artifact storage and return the path. For binary files (e.g. PNG), write directly to `CM_ARTIFACT_DIR`. |
 | `cm::parallel(fn1, fn2, ...)` | Run callables concurrently on native `std::thread`s. |
 | `cm::show(val)` | Debug-print any value using `ftl::debug_string`. |
 | `ftl::sha256_hex(s)` | Built-in FTLC SHA-256 helper. |
+
+### Checking search completeness
+
+Both helpers warn on stderr when a search is incomplete. To handle this in code, pass a `cm::SearchInfo` pointer. Each call replaces the previous status and suppresses the warning.
+
+```cpp
+cm::SearchInfo info;
+auto hits = cm::grep_json("TODO", "src", "*.hpp", 100, -1, &info);
+if (info.truncated()) {
+    std::fprintf(stderr, "Incomplete search. Narrow the path or raise the match limit.\n");
+    return 1;
+}
+std::printf("%s\n", hits.c_str());
+```
+
+`more_matches` means at least one match was omitted. `walk_limited` means traversal found more than 20,000 files. `skipped` counts filesystem errors and oversized text inputs (over 8 MiB). Check `first_skipped` for the first affected path. Directory walks exclude symlinks and ignored directories. Grep excludes files containing a NUL byte, checking only the first 8 KiB for oversized files.
+
+### Cache and output limits
+
+FTLC does not report header dependencies. The runtime recompiles cells when their source or shared definitions contain a preprocessor marker such as `#` or the literal assembly directive `.incbin`. This conservative check also catches markers in comments and strings. The bundled prelude is part of the cache key. Each prelude version has its own source directory so upgrades can coexist with running daemons.
+
+Cell stdout and stderr are captured up to 16 MiB each. Oversized responses preserve previews and spill to a shared artifact store limited to 64 files and 16 MiB total. The host protects files created with `cm::artifact_write` during that evaluation. A write that would exceed either limit within one evaluation throws an exception. Stderr gets priority over stdout for the remaining space. Later evaluations can evict older files. Large diagnostic reports spill as JSON Lines, with complete diagnostics and an omission count shown when space permits.
+
+If capture or storage cannot retain everything, the status footer reports lost bytes and structured responses include `stdout_dropped_bytes` or `stderr_dropped_bytes`. For larger data, write a workspace file directly. The separate `cm::sh` helper marks truncation at 4 MiB per stream.
 
 ## Tests & Benchmarks
 

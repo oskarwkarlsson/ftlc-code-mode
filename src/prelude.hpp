@@ -13,6 +13,7 @@ inline constexpr std::string_view kPreludeHeader = R"CPP(#pragma once
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -425,18 +426,58 @@ inline std::string patch_lines(std::string_view path, const std::vector<PatchOp>
     return detail::require_ok_data(detail::rpc_raw("patch_lines", args));
 }
 
-inline std::vector<std::string> glob(std::string_view pattern, int limit = 200) {
+struct SearchInfo {
+    bool more_matches = false;
+    bool walk_limited = false;
+    long long skipped = 0;
+    std::string first_skipped;
+    bool truncated() const { return more_matches || walk_limited || skipped != 0; }
+};
+
+namespace detail {
+inline std::string search_data(std::string_view tool, const std::string& args, SearchInfo* info) {
+    std::string response = rpc_raw(tool, args);
+    std::string data = require_ok_data(response);
+    std::string_view wire(response);
+    SearchInfo status;
+    auto flag = [&](std::string_view key) {
+        size_t pos = find_key(wire, key);
+        return pos != std::string_view::npos && wire.substr(pos).starts_with("true");
+    };
+    status.more_matches = flag("more_matches");
+    status.walk_limited = flag("walk_limited");
+    if (size_t pos = find_key(wire, "skipped"); pos != std::string_view::npos)
+        status.skipped = parse_ll(wire, pos);
+    if (size_t pos = find_key(wire, "first_skipped"); pos != std::string_view::npos)
+        parse_str(wire, pos, status.first_skipped);
+    if (info) *info = status;
+    else if (status.truncated()) {
+        std::string first;
+        if (status.skipped) {
+            first = " first=";
+            json_esc(first, status.first_skipped);
+        }
+        std::fprintf(stderr, "[cm::%s incomplete:%s%s skipped=%lld%s]\n", std::string(tool).c_str(),
+                     status.more_matches ? " match limit" : "",
+                     status.walk_limited ? " 20000-file limit" : "", status.skipped, first.c_str());
+    }
+    return data;
+}
+}  // namespace detail
+
+inline std::vector<std::string> glob(std::string_view pattern, int limit = 200, SearchInfo* info = nullptr) {
     std::string args = "{\"pattern\":";
     detail::json_esc(args, pattern);
     args += ",\"limit\":" + std::to_string(limit) + "}";
-    return detail::data_str_array(detail::require_ok_data(detail::rpc_raw("glob", args)));
+    return detail::data_str_array(detail::search_data("glob", args, info));
 }
 
 inline std::string grep_json(std::string_view pattern,
                              std::string_view path = "",
                              std::string_view glob_pat = "",
                              int limit = 100,
-                             int hashed = -1) {
+                             int hashed = -1,
+                             SearchInfo* info = nullptr) {
     std::string args = "{\"pattern\":";
     detail::json_esc(args, pattern);
     if (!path.empty()) {
@@ -451,7 +492,7 @@ inline std::string grep_json(std::string_view pattern,
     if (hashed == 0) args += ",\"hashed\":false";
     else if (hashed > 0) args += ",\"hashed\":true";
     args.push_back('}');
-    return detail::require_ok_data(detail::rpc_raw("grep", args));
+    return detail::search_data("grep", args, info);
 }
 
 inline ShellResult sh(std::string_view cmd, std::string_view cwd = "", long long timeout_ms = 0) {

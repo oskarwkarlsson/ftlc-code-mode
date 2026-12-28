@@ -131,6 +131,54 @@ struct Value {
     }
 };
 
+// Non-ASCII lead byte at i. Zero means that the serializer will emit U+FFFD.
+inline size_t utf8_width(std::string_view s, size_t i) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t need = 0;
+    uint32_t cp = 0;
+    if ((c & 0xE0) == 0xC0) { need = 2; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { need = 3; cp = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { need = 4; cp = c & 0x07; }
+    bool valid = need > 0 && i + need <= s.size();
+    if (valid) {
+        for (size_t k = 1; k < need; ++k) {
+            unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) { valid = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+    }
+    if (valid) {
+        if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) ||
+            (need == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+            (cp >= 0xD800 && cp <= 0xDFFF)) {
+            valid = false;
+        }
+    }
+    return valid ? need : 0;
+}
+
+// Normalize text before applying byte limits so escaping invalid bytes in JSON
+// cannot expand the decoded response beyond its budget.
+inline void repair_utf8(std::string& s) {
+    size_t start = 0;
+    std::string fixed;
+    for (size_t i = 0; i < s.size();) {
+        if (static_cast<unsigned char>(s[i]) < 0x80) {
+            ++i;
+        } else if (size_t n = utf8_width(s, i)) {
+            i += n;
+        } else {
+            fixed.append(s, start, i - start);
+            fixed += "\xEF\xBF\xBD";
+            start = ++i;
+        }
+    }
+    if (start) {
+        fixed.append(s, start, s.size() - start);
+        s = std::move(fixed);
+    }
+}
+
 inline void append_escaped(std::string& out, std::string_view s) {
     out.push_back('"');
     for (size_t i = 0; i < s.size();) {
@@ -153,28 +201,8 @@ inline void append_escaped(std::string& out, std::string_view s) {
                     out.push_back(static_cast<char>(c));
                     ++i;
                 } else {
-                    // Validate UTF-8 sequence; replace invalid bytes with U+FFFD for strict JSON.
-                    size_t need = 0;
-                    uint32_t cp = 0;
-                    if ((c & 0xE0) == 0xC0) { need = 2; cp = c & 0x1F; }
-                    else if ((c & 0xF0) == 0xE0) { need = 3; cp = c & 0x0F; }
-                    else if ((c & 0xF8) == 0xF0) { need = 4; cp = c & 0x07; }
-                    bool valid = need > 0 && i + need <= s.size();
-                    if (valid) {
-                        for (size_t k = 1; k < need; ++k) {
-                            unsigned char cc = static_cast<unsigned char>(s[i + k]);
-                            if ((cc & 0xC0) != 0x80) { valid = false; break; }
-                            cp = (cp << 6) | (cc & 0x3F);
-                        }
-                    }
-                    if (valid) {
-                        if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) ||
-                            (need == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
-                            (cp >= 0xD800 && cp <= 0xDFFF)) {
-                            valid = false;
-                        }
-                    }
-                    if (valid) {
+                    size_t need = utf8_width(s, i);
+                    if (need) {
                         out.append(s.data() + i, need);
                         i += need;
                     } else {

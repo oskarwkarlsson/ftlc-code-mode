@@ -25,6 +25,8 @@ struct RunResult {
     bool ok() const { return exit_code == 0 && !timed_out && !cancelled; }
     std::string out;
     std::string err;
+    size_t dropped_out = 0;
+    size_t dropped_err = 0;
     int64_t elapsed_ms = 0;
 };
 
@@ -190,10 +192,9 @@ inline RunResult run(const std::vector<std::string>& argv,
         for (;;) {
             ssize_t n = read(fds[idx], buf, sizeof(buf));
             if (n > 0) {
-                if (dst.size() < max_capture_bytes) {
-                    size_t take = std::min(static_cast<size_t>(n), max_capture_bytes - dst.size());
-                    dst.append(buf, take);
-                }
+                size_t take = std::min(static_cast<size_t>(n), max_capture_bytes - dst.size());
+                dst.append(buf, take);
+                (idx == 0 ? res.dropped_out : res.dropped_err) += static_cast<size_t>(n) - take;
             } else if (n == 0) {
                 close(fds[idx]);
                 open_fd[idx] = false;

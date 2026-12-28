@@ -62,10 +62,14 @@ def main():
             print(f"Tiny cell cold -O0: compile={d0['compile_ms']}ms run={d0['run_ms']}ms total={d0['total_ms']}ms")
             print(f"Tiny cell cold -O3: compile={d3['compile_ms']}ms run={d3['run_ms']}ms total={d3['total_ms']}ms")
             print(f"Tiny cell cached hit (median of 10): server={median([x[1]['total_ms'] for x in hits])}ms wall={median([x[0] for x in hits]):.1f}ms")
+            included = '#include <vector>\nstd::printf("ok\\n");'
+            eval_daemon(included)
+            wall, rebuilt = eval_daemon(included)
+            assert not rebuilt["cache_hit"], rebuilt
+            print(f"Tiny cell with header (recompiled): server={rebuilt['total_ms']}ms wall={wall:.1f}ms")
 
             # 2. Compute kernel: modular sum of squares 1..20_000_000 (overflow-free, verified vs python3)
             cpp_compute = """
-#include <cstdint>
 constexpr uint64_t MOD = 1000000007ULL;
 uint64_t acc = 0;
 for (uint64_t i = 1; i <= 20000000ULL; ++i) {
@@ -76,6 +80,7 @@ std::printf("%llu\\n", static_cast<unsigned long long>(acc));
 """
             _, dc_cold = eval_daemon(cpp_compute, opt="3", cache_on=True)
             _, dc_hit = eval_daemon(cpp_compute, opt="3", cache_on=True)
+            assert dc_hit["cache_hit"], dc_hit
             py_t0 = time.perf_counter()
             py_res = subprocess.run(
                 ["python3", "-c", "MOD=1000000007; acc=0\nfor i in range(1,20000001):\n acc=(acc+(i*i)%MOD)%MOD\nprint(acc)"],
