@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="ftlc-code-mode — space synthwave header" width="100%">
+</p>
+
 # ftlc-code-mode
 
 A **fast C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/ftlc)** — giving AI coding agents native-speed compute, workspace-confined loopback tools, and aggressive context-token savings in a **single zero-dependency static binary** (~620 KB, compiled by FTLC itself in ~150–210 ms).
