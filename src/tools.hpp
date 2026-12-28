@@ -49,8 +49,9 @@ public:
         auto it = kv_.find(key);
         if (it == kv_.end()) return false;
         kv_.erase(it);
-        dirty_set_.erase(key);
-        dirty_del_.insert(key);
+        if (dirty_set_.erase(key) == 0) {
+            dirty_del_.insert(key);
+        }
         return true;
     }
 
@@ -128,14 +129,17 @@ public:
     const std::string& artifact_dir() const { return artifact_dir_; }
     const Config& config() const { return cfg_; }
 
-    json::Value call(std::string_view name, const json::Value& args, SessionState* state) const {
+    json::Value call(std::string_view name,
+                     const json::Value& args,
+                     SessionState* state,
+                     std::atomic<bool>* cancel = nullptr) const {
         if (name == "read") return tool_read(args);
         if (name == "write") return tool_write(args);
         if (name == "edit") return tool_edit(args);
         if (name == "patch_lines") return tool_patch_lines(args);
-        if (name == "glob") return tool_glob(args);
-        if (name == "grep") return tool_grep(args);
-        if (name == "sh") return tool_sh(args);
+        if (name == "glob") return tool_glob(args, cancel);
+        if (name == "grep") return tool_grep(args, cancel);
+        if (name == "sh") return tool_sh(args, cancel);
         if (name == "list_tools") return tool_catalog();
         if (name == "artifact_write") return tool_artifact_write(args);
         if (name == "state_get") return tool_state_get(args, state);
@@ -174,7 +178,8 @@ public:
         add("state_put", "cm::state_put(key, value)", "Store a cross-cell string value in host session state.");
         add("state_del", "cm::state_del(key)", "Delete a key from host session state.");
         add("state_keys", "cm::state_keys()", "List keys in host session state.");
-        add("artifact_write", "cm::artifact_write(tag, content)", "Save large data to an artifact file and return its path.");
+        add("artifact_write", "cm::artifact_write(tag, content, ext=\"log\")",
+            "Save large data/viz to an artifact file with sanitized extension and return its path.");
         add("parallel", "cm::parallel(fn1, fn2, ...)", "Run callables concurrently on std::thread inside the cell.");
         return ok_obj(std::move(arr));
     }
@@ -199,7 +204,11 @@ private:
 
     bool resolve_hashed_flag(const json::Value& args, bool& hashed, std::string& err) const {
         const json::Value* hv = args.get("hashed");
-        if (hv && hv->is_bool()) {
+        if (hv && !hv->is_null()) {
+            if (!hv->is_bool()) {
+                err = "'hashed' must be a boolean";
+                return false;
+            }
             if (hv->b && cfg_.hashline == HashlineMode::Off) {
                 err = "hashline mode is disabled (--hashline off)";
                 return false;
@@ -264,7 +273,7 @@ private:
         if (path.empty() || !cv || !cv->is_string()) return err_obj("missing 'path' or string 'content'");
         std::string abs, err;
         if (!fs::resolve_writable_confined(cfg_.workspace, path, abs, err)) return err_obj(err);
-        if (!fs::write_atomic(abs, cv->s, err)) return err_obj(err);
+        if (!fs::write_atomic(abs, cv->s, err, 0644, true)) return err_obj(err);
         json::Value d = json::Value::object();
         d.set("path", fs::rel_path(cfg_.workspace, abs));
         d.set("bytes", static_cast<int64_t>(cv->s.size()));
@@ -311,7 +320,7 @@ private:
         }
         out.append(content, last, content.size() - last);
 
-        if (!fs::write_atomic(abs, out, err)) return err_obj(err);
+        if (!fs::write_atomic(abs, out, err, 0644, true)) return err_obj(err);
         json::Value d = json::Value::object();
         d.set("path", fs::rel_path(cfg_.workspace, abs));
         d.set("replacements", static_cast<int64_t>(count));
@@ -325,7 +334,9 @@ private:
         for (size_t i = 0; i < colon; ++i) {
             char c = anchor[i];
             if (c < '0' || c > '9') return false;
-            ln = ln * 10 + (c - '0');
+            int digit = c - '0';
+            if (ln > (INT64_MAX - digit) / 10) return false;
+            ln = ln * 10 + digit;
         }
         if (ln <= 0) return false;
         line_out = ln;
@@ -360,6 +371,7 @@ private:
         std::string content;
         if (!fs::read_file(abs, content, err)) return err_obj(err);
         bool had_trailing_nl = !content.empty() && content.back() == '\n';
+        std::string eol = content.contains("\r\n") ? "\r\n" : "\n";
         auto raw_lines = fs::split_lines_keep(content);
         std::vector<std::string> lines;
         lines.reserve(raw_lines.size());
@@ -418,19 +430,36 @@ private:
             ops.push_back(std::move(p));
         }
 
-        // Apply bottom-up so earlier line indices remain valid.
-        std::sort(ops.begin(), ops.end(), [](const ParsedOp& a, const ParsedOp& b) {
-            if (a.start != b.start) return a.start > b.start;
-            return a.end > b.end;
-        });
-        for (size_t i = 1; i < ops.size(); ++i) {
-            const auto& prev = ops[i - 1];
-            const auto& cur = ops[i];
-            if (cur.end >= prev.start && (cur.kind == "replace" || cur.kind == "delete") &&
-                (prev.kind == "replace" || prev.kind == "delete")) {
-                return err_obj("overlapping patch_lines edits");
+        // Pairwise overlap check across ALL ops (including insert_* vs delete/replace).
+        auto is_edit = [](const ParsedOp& o) { return o.kind == "replace" || o.kind == "delete"; };
+        for (size_t i = 0; i < ops.size(); ++i) {
+            for (size_t j = i + 1; j < ops.size(); ++j) {
+                const auto& a = ops[i];
+                const auto& b = ops[j];
+                if (is_edit(a) && is_edit(b)) {
+                    if (!(a.end < b.start || b.end < a.start)) {
+                        return err_obj("overlapping patch_lines edits");
+                    }
+                } else if (is_edit(a) || is_edit(b)) {
+                    const auto& ed = is_edit(a) ? a : b;
+                    const auto& ins = is_edit(a) ? b : a;
+                    if (ins.start >= ed.start && ins.start <= ed.end) {
+                        return err_obj("overlapping patch_lines insert and edit on same range");
+                    }
+                }
             }
         }
+
+        // Apply bottom-up so earlier line indices remain valid.
+        // Stable sort preserves caller order; for identical anchor line, run insert_after before insert_before.
+        std::stable_sort(ops.begin(), ops.end(), [](const ParsedOp& a, const ParsedOp& b) {
+            if (a.start != b.start) return a.start > b.start;
+            if (a.end != b.end) return a.end > b.end;
+            bool a_after = (a.kind == "insert_after");
+            bool b_after = (b.kind == "insert_after");
+            if (a_after != b_after) return a_after;
+            return false;
+        });
 
         auto split_insert = [](const std::string& text) {
             std::vector<std::string> res;
@@ -455,17 +484,21 @@ private:
             size_t sidx = static_cast<size_t>(op.start - 1);
             size_t eidx = static_cast<size_t>(op.end);
             if (op.kind == "delete") {
+                if (eidx > lines.size() || sidx > eidx) return err_obj("patch_lines index out of bounds");
                 lines.erase(lines.begin() + static_cast<ptrdiff_t>(sidx),
                             lines.begin() + static_cast<ptrdiff_t>(eidx));
             } else if (op.kind == "replace") {
+                if (eidx > lines.size() || sidx > eidx) return err_obj("patch_lines index out of bounds");
                 auto repl = split_insert(op.text);
                 lines.erase(lines.begin() + static_cast<ptrdiff_t>(sidx),
                             lines.begin() + static_cast<ptrdiff_t>(eidx));
                 lines.insert(lines.begin() + static_cast<ptrdiff_t>(sidx), repl.begin(), repl.end());
             } else if (op.kind == "insert_after") {
+                if (sidx + 1 > lines.size()) return err_obj("patch_lines index out of bounds");
                 auto ins = split_insert(op.text);
                 lines.insert(lines.begin() + static_cast<ptrdiff_t>(sidx + 1), ins.begin(), ins.end());
             } else if (op.kind == "insert_before") {
+                if (sidx > lines.size()) return err_obj("patch_lines index out of bounds");
                 auto ins = split_insert(op.text);
                 lines.insert(lines.begin() + static_cast<ptrdiff_t>(sidx), ins.begin(), ins.end());
             }
@@ -475,9 +508,9 @@ private:
         rebuilt.reserve(content.size() + 64);
         for (size_t i = 0; i < lines.size(); ++i) {
             rebuilt += lines[i];
-            if (i + 1 < lines.size() || had_trailing_nl) rebuilt.push_back('\n');
+            if (i + 1 < lines.size() || had_trailing_nl) rebuilt += eol;
         }
-        if (!fs::write_atomic(abs, rebuilt, err)) return err_obj(err);
+        if (!fs::write_atomic(abs, rebuilt, err, 0644, true)) return err_obj(err);
         json::Value d = json::Value::object();
         d.set("path", fs::rel_path(cfg_.workspace, abs));
         d.set("ops_applied", static_cast<int64_t>(ops.size()));
@@ -485,13 +518,14 @@ private:
         return ok_obj(std::move(d));
     }
 
-    json::Value tool_glob(const json::Value& args) const {
+    json::Value tool_glob(const json::Value& args, std::atomic<bool>* cancel = nullptr) const {
         std::string_view pattern = args.str_or("pattern");
         int64_t limit = std::max<int64_t>(1, args.int_or("limit", 200));
         std::vector<std::string> files;
-        fs::walk_files(cfg_.workspace, cfg_.workspace, files, 20000);
+        fs::walk_files(cfg_.workspace, files, 20000);
         json::Value out = json::Value::array();
         for (const auto& abs : files) {
+            if (cancel && cancel->load(std::memory_order_relaxed)) return err_obj("cancelled");
             std::string rel = fs::rel_path(cfg_.workspace, abs);
             if (pattern.empty() || fs::match_glob(pattern, rel)) {
                 out.push(json::Value(std::move(rel)));
@@ -501,7 +535,7 @@ private:
         return ok_obj(std::move(out));
     }
 
-    json::Value tool_grep(const json::Value& args) const {
+    json::Value tool_grep(const json::Value& args, std::atomic<bool>* cancel = nullptr) const {
         std::string_view pat = args.str_or("pattern");
         if (pat.empty()) return err_obj("missing 'pattern'");
         bool hashed = false;
@@ -515,7 +549,7 @@ private:
 
         std::regex re;
         try {
-            re = std::regex(std::string(pat), std::regex::ECMAScript);
+            re = std::regex(std::string(pat), std::regex::ECMAScript | std::regex::nosubs);
         } catch (const std::exception& e) {
             return err_obj(std::string("invalid regex: ") + e.what());
         }
@@ -530,28 +564,37 @@ private:
             if (stat(abs.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
                 files.push_back(std::move(abs));
             } else {
-                fs::walk_files(cfg_.workspace, abs, files, 20000);
+                fs::walk_files(abs, files, 20000);
             }
         } else {
-            fs::walk_files(cfg_.workspace, cfg_.workspace, files, 20000);
+            fs::walk_files(cfg_.workspace, files, 20000);
         }
 
         json::Value matches = json::Value::array();
         bool truncated_hits = false;
         for (const auto& abs : files) {
+            if (cancel && cancel->load(std::memory_order_relaxed)) return err_obj("cancelled");
             std::string rel = fs::rel_path(cfg_.workspace, abs);
             if (!glob_pat.empty() && !fs::match_glob(glob_pat, rel)) continue;
             struct stat st {};
-            if (stat(abs.c_str(), &st) != 0 || st.st_size > 8 * 1024 * 1024) continue;
+            if (stat(abs.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 8 * 1024 * 1024) continue;
             std::string content;
             if (!fs::read_file(abs, content, err, 8 * 1024 * 1024)) continue;
             if (content.contains('\0')) continue;  // skip binary files
 
             auto lines = fs::split_lines_keep(content);
             for (size_t i = 0; i < lines.size(); ++i) {
+                if ((i & 255) == 0 && cancel && cancel->load(std::memory_order_relaxed)) {
+                    return err_obj("cancelled");
+                }
                 std::string_view line = fs::strip_eol(lines[i]);
-                std::cmatch cm_res;
-                if (std::regex_search(line.data(), line.data() + line.size(), cm_res, re)) {
+                bool matched = false;
+                try {
+                    matched = std::regex_search(line.data(), line.data() + line.size(), re);
+                } catch (const std::exception& e) {
+                    return err_obj(std::string("regex match error: ") + e.what());
+                }
+                if (matched) {
                     json::Value m = json::Value::object();
                     m.set("file", rel);
                     m.set("line", static_cast<int64_t>(i + 1));
@@ -577,7 +620,7 @@ private:
         return ok_obj(std::move(matches));
     }
 
-    json::Value tool_sh(const json::Value& args) const {
+    json::Value tool_sh(const json::Value& args, std::atomic<bool>* cancel = nullptr) const {
         if (!cfg_.allow_shell) return err_obj("shell tool is disabled (--no-shell)");
         std::string_view cmd = args.str_or("cmd");
         if (cmd.empty()) return err_obj("missing 'cmd'");
@@ -592,7 +635,7 @@ private:
         int64_t tmo = args.int_or("timeout_ms", cfg_.timeout_ms);
         if (tmo <= 0) tmo = cfg_.timeout_ms;
         auto envp = filter_env(cfg_.allow_env);
-        auto r = proc::run({"/bin/sh", "-c", std::string(cmd)}, cwd, envp, tmo);
+        auto r = proc::run({"/bin/sh", "-c", std::string(cmd)}, cwd, envp, tmo, 4 * 1024 * 1024, cancel);
 
         json::Value d = json::Value::object();
         d.set("code", r.exit_code);
@@ -606,6 +649,7 @@ private:
 
     json::Value tool_artifact_write(const json::Value& args) const {
         std::string_view tag = args.str_or("tag", "data");
+        std::string_view ext = args.str_or("ext", "log");
         const json::Value* cv = args.get("content");
         if (!cv || !cv->is_string()) return err_obj("missing string 'content'");
         std::string safe_tag;
@@ -615,9 +659,10 @@ private:
             }
         }
         if (safe_tag.empty()) safe_tag = "data";
+        if (safe_tag.size() > 64) safe_tag.resize(64);
         std::string path =
-            fs::spill_artifact(artifact_dir_, safe_tag, cv->s, cfg_.max_artifacts, cfg_.max_artifact_total_bytes);
-        if (path.empty()) return err_obj("failed to write artifact");
+            fs::spill_artifact(artifact_dir_, safe_tag, cv->s, cfg_.max_artifacts, cfg_.max_artifact_total_bytes, ext);
+        if (path.empty()) return err_obj("failed to write artifact in " + artifact_dir_);
         json::Value d = json::Value::object();
         d.set("path", path);
         d.set("bytes", static_cast<int64_t>(cv->s.size()));

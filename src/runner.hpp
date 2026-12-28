@@ -10,11 +10,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -296,13 +298,14 @@ public:
     void stop() {
         bool expected = true;
         if (!running_.compare_exchange_strong(expected, false)) return;
+        cancel_.store(true, std::memory_order_release);
         if (wake_pipe_[1] >= 0) {
             char b = 1;
             (void)!write(wake_pipe_[1], &b, 1);
         }
         if (accept_thread_.joinable()) accept_thread_.join();
-        for (auto& t : client_threads_) {
-            if (t.joinable()) t.join();
+        for (auto& ct : client_threads_) {
+            if (ct.thread.joinable()) ct.thread.join();
         }
         client_threads_.clear();
         if (listen_fd_ >= 0) {
@@ -314,14 +317,30 @@ public:
     }
 
 private:
+    struct ClientThread {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
     const ToolHost& tools_;
     SessionState* state_;
     std::string sock_path_;
     int listen_fd_ = -1;
     int wake_pipe_[2] = {-1, -1};
     std::atomic<bool> running_{false};
+    std::atomic<bool> cancel_{false};
     std::thread accept_thread_;
-    std::vector<std::thread> client_threads_;
+    std::vector<ClientThread> client_threads_;
+
+    void reap_finished_clients() {
+        for (size_t i = 0; i < client_threads_.size();) {
+            if (client_threads_[i].done->load(std::memory_order_acquire)) {
+                if (client_threads_[i].thread.joinable()) client_threads_[i].thread.join();
+                client_threads_.erase(client_threads_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
 
     void close_wake() {
         if (wake_pipe_[0] >= 0) {
@@ -348,56 +367,103 @@ private:
             }
             if (pfds[1].revents & POLLIN) break;
             if (pfds[0].revents & POLLIN) {
+                static constexpr size_t kMaxClientThreads = 64;
                 for (;;) {
-                    int cfd = accept(listen_fd_, nullptr, nullptr);
+                    int cfd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
                     if (cfd < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                         break;
                     }
-                    // Ensure client fd is blocking with close-on-exec.
-                    int fl = fcntl(cfd, F_GETFL, 0);
-                    if (fl >= 0) (void)fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
-                    (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
-                    client_threads_.emplace_back([this, cfd] { handle_client(cfd); });
+                    reap_finished_clients();
+                    if (client_threads_.size() >= kMaxClientThreads) {
+                        close(cfd);
+                        continue;
+                    }
+                    auto done = std::make_shared<std::atomic<bool>>(false);
+                    try {
+                        std::thread th([this, cfd, done] {
+                            try {
+                                handle_client(cfd);
+                            } catch (...) {
+                                close(cfd);
+                            }
+                            done->store(true, std::memory_order_release);
+                        });
+                        client_threads_.push_back({std::move(th), done});
+                    } catch (...) {
+                        close(cfd);
+                    }
                 }
             }
         }
     }
 
+    bool send_all_cancellable(int cfd, std::string_view wire) const {
+        size_t off = 0;
+        while (off < wire.size()) {
+            if (cancel_.load(std::memory_order_acquire)) return false;
+            ssize_t n = send(cfd, wire.data() + off, wire.size() - off, MSG_NOSIGNAL);
+            if (n > 0) {
+                off += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd pfds[2]{};
+                pfds[0].fd = cfd;
+                pfds[0].events = POLLOUT;
+                pfds[1].fd = wake_pipe_[0];
+                pfds[1].events = POLLIN;
+                int r = poll(pfds, 2, 100);
+                if (r < 0 && errno == EINTR) continue;
+                if (r > 0 && (pfds[1].revents & POLLIN)) return false;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
     void handle_client(int cfd) {
+        static constexpr size_t kMaxRpcLineBytes = 16 * 1024 * 1024;
         std::string buf;
+        size_t scan_from = 0;
         char chunk[8192];
         for (;;) {
-            size_t nl = buf.find('\n');
+            if (cancel_.load(std::memory_order_acquire)) break;
+            size_t nl = buf.find('\n', scan_from);
             if (nl != std::string::npos) {
                 std::string line = buf.substr(0, nl);
                 buf.erase(0, nl + 1);
+                scan_from = 0;
                 json::Value req;
                 std::string err;
                 json::Value resp;
-                if (!json::parse(line, req, err) || !req.is_object()) {
+                try {
+                    if (!json::parse(line, req, err) || !req.is_object()) {
+                        resp = json::Value::object();
+                        resp.set("ok", false);
+                        resp.set("error", "invalid RPC JSON: " + err);
+                    } else {
+                        std::string_view tool = req.str_or("tool");
+                        const json::Value* args = req.get("args");
+                        json::Value empty = json::Value::object();
+                        resp = tools_.call(tool, (args && args->is_object()) ? *args : empty, state_, &cancel_);
+                    }
+                } catch (const std::exception& e) {
                     resp = json::Value::object();
                     resp.set("ok", false);
-                    resp.set("error", "invalid RPC JSON: " + err);
-                } else {
-                    std::string_view tool = req.str_or("tool");
-                    const json::Value* args = req.get("args");
-                    json::Value empty = json::Value::object();
-                    resp = tools_.call(tool, (args && args->is_object()) ? *args : empty, state_);
+                    resp.set("error", std::string("host tool exception: ") + e.what());
                 }
                 std::string wire = json::dump(resp);
                 wire.push_back('\n');
-                size_t off = 0;
-                while (off < wire.size()) {
-                    ssize_t n = send(cfd, wire.data() + off, wire.size() - off, MSG_NOSIGNAL);
-                    if (n <= 0) {
-                        close(cfd);
-                        return;
-                    }
-                    off += static_cast<size_t>(n);
+                if (!send_all_cancellable(cfd, wire)) {
+                    close(cfd);
+                    return;
                 }
                 continue;
             }
+            scan_from = buf.size();
             struct pollfd pfds[2]{};
             pfds[0].fd = cfd;
             pfds[0].events = POLLIN;
@@ -411,7 +477,9 @@ private:
             if (pfds[1].revents & POLLIN) break;
             if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
                 ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
                 if (n <= 0) break;
+                if (buf.size() + static_cast<size_t>(n) > kMaxRpcLineBytes) break;
                 buf.append(chunk, static_cast<size_t>(n));
             }
         }
@@ -430,9 +498,19 @@ public:
         if (!fs::read_file(prelude_path_, existing, err) || existing != kPreludeHeader) {
             fs::write_atomic(prelude_path_, kPreludeHeader, err);
         }
-        // Query FTLC version once for build cache keying.
+        // Query FTLC version once for build cache keying; fall back to bin path + stat.
         auto vr = proc::run({cfg_.ftlc_bin, "--version"}, cfg_.workspace, filter_env(cfg_.allow_env), 5000);
-        ftlc_version_ = vr.ok() ? std::string(fs::strip_eol(vr.out)) : "ftlc-unknown";
+        if (vr.ok()) {
+            ftlc_version_ = std::string(fs::strip_eol(vr.out));
+        } else {
+            struct stat st {};
+            if (stat(cfg_.ftlc_bin.c_str(), &st) == 0) {
+                ftlc_version_ = "ftlc-unknown:" + cfg_.ftlc_bin + ":" + std::to_string(st.st_size) + ":" +
+                                std::to_string(st.st_mtim.tv_sec);
+            } else {
+                ftlc_version_ = "ftlc-unknown:" + cfg_.ftlc_bin;
+            }
+        }
     }
 
     const Config& config() const { return cfg_; }
@@ -467,8 +545,7 @@ public:
 
     void reset_session(const std::string& name) {
         std::lock_guard<std::mutex> lk(sessions_mu_);
-        auto it = sessions_.find(name);
-        if (it != sessions_.end()) it->second.clear();
+        sessions_.erase(name);
     }
 
     size_t set_session_defs(const std::string& name, const std::string& code, bool append) {
@@ -505,16 +582,22 @@ public:
         resp.defs_bytes = defs.size();
 
         int user_line_offset = 0;
-        std::string src = wrap_cell(req.code, defs, user_line_offset);
+        int defs_lines = count_newlines(defs) + (!defs.empty() && defs.back() != '\n' ? 1 : 0);
+        int top_lines = 0;
+        int preamble_lines = 1;  // #include "cm_prelude.hpp"\n
+        std::string src = wrap_cell(req.code, defs, user_line_offset, top_lines);
 
         std::string key_input = ftlc_version_ + "\n" + resp.opt + "\n" +
                                 (req.extra_check ? "W" : "") + (req.ubsan ? "U" : "") + "\n" +
                                 prelude_hash_ + "\n" + src;
         std::string key = ftl::sha256_hex(key_input).substr(0, 24);
-        std::string src_path = cfg_.runtime_dir + "/cell-" + key + ".cpp";
+        uint64_t src_id = ++sock_seq_;
+        std::string src_path = cfg_.runtime_dir + "/cell-" + key + "-" + std::to_string(getpid()) + "-" +
+                               std::to_string(src_id) + ".cpp";
         std::string bin_path = cfg_.cache_dir + "/cell-" + key;
 
-        bool use_cache = req.cache && cfg_.cache_enabled && !req.diff_opt;
+        // Disable binary cache hits when --wall is requested so compiler warnings are never suppressed.
+        bool use_cache = req.cache && cfg_.cache_enabled && !req.diff_opt && !req.extra_check;
         std::string env_err;
 
         // Handle --diff-opt (compile & compare -O0 vs -O<opt> via FTLC).
@@ -528,6 +611,7 @@ public:
             std::string sock_path = cfg_.runtime_dir + "/lb-" + std::to_string(getpid()) + "-" + std::to_string(id) + ".sock";
             LoopbackServer lb(tools_, &state, sock_path);
             if (!lb.start(env_err)) {
+                unlink(src_path.c_str());
                 resp.error = env_err;
                 finalize_total(resp, total_t0);
                 return resp;
@@ -535,23 +619,33 @@ public:
             auto envp = filter_env(cfg_.allow_env, {
                 {"CM_SOCK", sock_path},
                 {"CM_WORKSPACE", cfg_.workspace},
+                {"CM_ARTIFACT_DIR", tools_.artifact_dir()},
                 {"FTLC_DIFF_TIMEOUT", std::to_string(std::max<int64_t>(1, timeout_ms / 1000))},
             });
             std::vector<std::string> argv = {
                 cfg_.ftlc_bin, "--diff-opt", "--diagnostics-format=json",
-                "-O" + resp.opt, "-I", cfg_.runtime_dir, src_path,
+                "-O" + resp.opt, "-I", cfg_.runtime_dir,
             };
-            for (const auto& a : req.args) argv.push_back(a);
+            if (req.extra_check) argv.push_back("-Wall");
+            if (req.ubsan) argv.push_back("-fsanitize=undefined");
+            argv.push_back(src_path);
+            if (!req.args.empty()) {
+                argv.push_back("--");
+                for (const auto& a : req.args) argv.push_back(a);
+            }
             auto dr = proc::run(argv, cfg_.workspace, envp, timeout_ms * 2 + 5000);
             lb.stop();
             unlink(src_path.c_str());
             resp.run_ms = dr.elapsed_ms;
             resp.exit_code = dr.exit_code;
             resp.timed_out = dr.timed_out;
-            parse_diagnostics(dr.err, src_path, user_line_offset, resp);
+            parse_diagnostics(dr.err, src_path, preamble_lines, defs_lines, top_lines, user_line_offset, resp);
             resp.stdout_text = fs::clean_terminal_output(dr.out);
-            if (dr.exit_code != 0) {
-                resp.diff_opt_mismatch = dr.err.contains("differs");
+            if (dr.timed_out) {
+                resp.error = "diff-opt timed out after " + std::to_string(timeout_ms * 2 + 5000) + "ms";
+            } else if (dr.exit_code != 0) {
+                bool has_diff_marker = dr.err.contains("differs at line") || dr.err.contains("exit status differs");
+                resp.diff_opt_mismatch = resp.diagnostics.empty() && has_diff_marker;
                 if (!resp.diff_opt_mismatch && !resp.diagnostics.empty()) resp.compile_failed = true;
             }
             resp.ok = dr.ok();
@@ -593,7 +687,7 @@ public:
             resp.compile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - comp_t0)
                                   .count();
-            parse_diagnostics(cr.err, src_path, user_line_offset, resp);
+            parse_diagnostics(cr.err, src_path, preamble_lines, defs_lines, top_lines, user_line_offset, resp);
             if (!cr.ok()) {
                 unlink(tmp_bin.c_str());
                 resp.compile_failed = true;
@@ -608,6 +702,7 @@ public:
             }
             if (use_cache) {
                 if (rename(tmp_bin.c_str(), bin_path.c_str()) != 0) {
+                    use_cache = false;
                     bin_path = tmp_bin;
                 } else {
                     fs::evict_artifacts(cfg_.cache_dir, cfg_.max_cache_files, cfg_.max_cache_bytes);
@@ -631,6 +726,7 @@ public:
         auto envp = filter_env(cfg_.allow_env, {
             {"CM_SOCK", sock_path},
             {"CM_WORKSPACE", cfg_.workspace},
+            {"CM_ARTIFACT_DIR", tools_.artifact_dir()},
         });
         std::vector<std::string> run_argv;
         run_argv.push_back(bin_path);
@@ -685,12 +781,56 @@ private:
         return n;
     }
 
-    // Detects if user code already defines a top-level main() function (ignoring strings/comments).
+    // Detects if user code defines a top-level main() function.
+    // Handles digit separators (1'000), raw strings (R"d(...)d"), #if 0 blocks,
+    // comments between main and '(', and excludes qualified calls (ns::main()).
     static bool has_main_function(std::string_view code) {
         int brace = 0;
+        int pp_skip_depth = 0;
+        bool at_line_start = true;
+        char prev_nonws = 0;
         size_t i = 0;
         while (i < code.size()) {
             char c = code[i];
+            if (c == '\n') {
+                at_line_start = true;
+                ++i;
+                continue;
+            }
+            if (at_line_start && (c == ' ' || c == '\t' || c == '\r')) {
+                ++i;
+                continue;
+            }
+            if (at_line_start && c == '#') {
+                size_t ls = i;
+                while (i < code.size() && code[i] != '\n') {
+                    if (code[i] == '\\' && i + 1 < code.size() && code[i + 1] == '\n') i += 2;
+                    else ++i;
+                }
+                std::string_view dir = code.substr(ls + 1, i - ls - 1);
+                while (!dir.empty() && (dir.front() == ' ' || dir.front() == '\t')) dir.remove_prefix(1);
+                if (pp_skip_depth > 0) {
+                    if (dir.starts_with("if")) ++pp_skip_depth;
+                    else if (dir.starts_with("endif")) --pp_skip_depth;
+                    else if (pp_skip_depth == 1 && (dir.starts_with("else") || dir.starts_with("elif"))) {
+                        pp_skip_depth = 0;
+                    }
+                } else if (dir.starts_with("if") && dir.size() > 2 && (dir[2] == ' ' || dir[2] == '\t')) {
+                    size_t k = 2;
+                    while (k < dir.size() && (dir[k] == ' ' || dir[k] == '\t')) ++k;
+                    if (k < dir.size() && dir[k] == '0' &&
+                        (k + 1 == dir.size() || !std::isalnum(static_cast<unsigned char>(dir[k + 1])))) {
+                        pp_skip_depth = 1;
+                    }
+                }
+                at_line_start = true;
+                continue;
+            }
+            at_line_start = false;
+            if (pp_skip_depth > 0) {
+                ++i;
+                continue;
+            }
             if (c == '/' && i + 1 < code.size() && code[i + 1] == '/') {
                 i += 2;
                 while (i < code.size() && code[i] != '\n') ++i;
@@ -699,7 +839,24 @@ private:
             if (c == '/' && i + 1 < code.size() && code[i + 1] == '*') {
                 i += 2;
                 while (i + 1 < code.size() && !(code[i] == '*' && code[i + 1] == '/')) ++i;
-                i += 2;
+                i = std::min(code.size(), i + 2);
+                continue;
+            }
+            // Raw string literal: R"delim(...)delim"
+            if (c == 'R' && i + 1 < code.size() && code[i + 1] == '"') {
+                size_t dstart = i + 2;
+                size_t paren = code.find('(', dstart);
+                if (paren != std::string_view::npos && paren - dstart <= 16) {
+                    std::string end_tok = ")" + std::string(code.substr(dstart, paren - dstart)) + "\"";
+                    size_t close_pos = code.find(end_tok, paren + 1);
+                    i = (close_pos == std::string_view::npos) ? code.size() : close_pos + end_tok.size();
+                    prev_nonws = '"';
+                    continue;
+                }
+            }
+            // Digit separator inside numeric literal (e.g. 1'000): skip literal cleanly.
+            if (c == '\'' && std::isalnum(static_cast<unsigned char>(prev_nonws))) {
+                ++i;
                 continue;
             }
             if (c == '"' || c == '\'') {
@@ -714,15 +871,18 @@ private:
                         ++i;
                     }
                 }
+                prev_nonws = q;
                 continue;
             }
             if (c == '{') {
                 ++brace;
+                prev_nonws = c;
                 ++i;
                 continue;
             }
             if (c == '}') {
                 if (brace > 0) --brace;
+                prev_nonws = c;
                 ++i;
                 continue;
             }
@@ -730,33 +890,55 @@ private:
                 size_t st = i;
                 while (i < code.size() && (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '_')) ++i;
                 std::string_view ident = code.substr(st, i - st);
-                if (ident == "main") {
+                if (ident == "main" && prev_nonws != ':' && prev_nonws != '.' && prev_nonws != '>') {
+                    // Skip whitespace and comments between 'main' and '('.
                     size_t j = i;
-                    while (j < code.size() && (code[j] == ' ' || code[j] == '\t' || code[j] == '\n' || code[j] == '\r')) ++j;
+                    while (j < code.size()) {
+                        char jc = code[j];
+                        if (jc == ' ' || jc == '\t' || jc == '\n' || jc == '\r') {
+                            ++j;
+                        } else if (jc == '/' && j + 1 < code.size() && code[j + 1] == '/') {
+                            j += 2;
+                            while (j < code.size() && code[j] != '\n') ++j;
+                        } else if (jc == '/' && j + 1 < code.size() && code[j + 1] == '*') {
+                            j += 2;
+                            while (j + 1 < code.size() && !(code[j] == '*' && code[j + 1] == '/')) ++j;
+                            j = std::min(code.size(), j + 2);
+                        } else {
+                            break;
+                        }
+                    }
                     if (j < code.size() && code[j] == '(') return true;
                 }
+                prev_nonws = ident.back();
                 continue;
             }
+            if (c != ' ' && c != '\t' && c != '\r') prev_nonws = c;
             ++i;
         }
         return false;
     }
 
-    static std::string wrap_cell(const std::string& code, const std::string& defs, int& line_offset_out) {
+    static std::string wrap_cell(const std::string& code,
+                                 const std::string& defs,
+                                 int& body_line_offset_out,
+                                 int& top_lines_out) {
         std::string header = "#include \"cm_prelude.hpp\"\n";
         if (!defs.empty()) {
             header += defs;
             if (header.back() != '\n') header.push_back('\n');
         }
         if (has_main_function(code)) {
-            line_offset_out = count_newlines(header);
+            top_lines_out = 0;
+            body_line_offset_out = count_newlines(header);
             return header + code + "\n";
         }
-        // Hoist leading #include / #define / #pragma / using lines out of main().
+        // Hoist leading #include / #define (incl. backslash continuations) / #pragma / using / comments out of main().
         std::string top;
         std::string body;
         size_t pos = 0;
         bool in_top = true;
+        bool in_cont = false;
         while (pos < code.size()) {
             size_t nl = code.find('\n', pos);
             std::string_view line = (nl == std::string::npos) ? std::string_view(code).substr(pos)
@@ -764,26 +946,37 @@ private:
             size_t ws = 0;
             while (ws < line.size() && (line[ws] == ' ' || line[ws] == '\t')) ++ws;
             std::string_view trimmed = line.substr(ws);
-            if (in_top && (trimmed.starts_with("#include") || trimmed.starts_with("#pragma") ||
+            bool cont_here = false;
+            {
+                std::string_view no_eol = fs::strip_eol(line);
+                if (!no_eol.empty() && no_eol.back() == '\\') cont_here = true;
+            }
+            if (in_top && (in_cont || trimmed.starts_with("#include") || trimmed.starts_with("#pragma") ||
                            trimmed.starts_with("#define") || trimmed.starts_with("using namespace ") ||
-                           trimmed.empty() || trimmed == "\n" || trimmed == "\r\n")) {
+                           trimmed.starts_with("//") || trimmed.empty() || trimmed == "\n" || trimmed == "\r\n")) {
                 top.append(line);
+                in_cont = cont_here;
             } else {
                 in_top = false;
+                in_cont = false;
                 body.append(line);
             }
             if (nl == std::string::npos) break;
             pos = nl + 1;
         }
+        if (!top.empty() && top.back() != '\n') top.push_back('\n');
+        top_lines_out = count_newlines(top);
         std::string prefix = header + top + "int main(int argc, char** argv) {\n(void)argc; (void)argv;\n";
-        // Approximate line offset so single-body cells map cleanly to cell line 1.
-        line_offset_out = count_newlines(prefix) - count_newlines(top);
+        body_line_offset_out = count_newlines(prefix) - top_lines_out;
         return prefix + body + "\nreturn 0;\n}\n";
     }
 
     static void parse_diagnostics(const std::string& raw_err,
                                   const std::string& src_path,
-                                  int line_offset,
+                                  int preamble_lines,
+                                  int defs_lines,
+                                  int top_lines,
+                                  int body_line_offset,
                                   EvalResponse& resp) {
         size_t pos = 0;
         std::string non_json;
@@ -804,8 +997,19 @@ private:
                         int64_t ln = dv.int_or("line");
                         d.col = dv.int_or("col");
                         if (f == src_path) {
-                            d.file = "cell";
-                            d.line = std::max<int64_t>(1, ln - line_offset);
+                            if (ln <= preamble_lines) {
+                                d.file = "prelude";
+                                d.line = ln;
+                            } else if (ln <= preamble_lines + defs_lines) {
+                                d.file = "defs";
+                                d.line = ln - preamble_lines;
+                            } else if (ln <= preamble_lines + defs_lines + top_lines) {
+                                d.file = "cell";
+                                d.line = ln - preamble_lines - defs_lines;
+                            } else {
+                                d.file = "cell";
+                                d.line = std::max<int64_t>(1, ln - body_line_offset);
+                            }
                         } else {
                             d.file = f;
                             d.line = ln;
@@ -835,7 +1039,7 @@ private:
         }
     }
 
-    // Single TOTAL output budget across stdout, stderr, and error text.
+    // Strict total output budget across diagnostics, stdout, stderr, and error text.
     void apply_state_and_budget(EvalResponse& resp, SessionState& state) {
         StateDelta delta = state.take_delta();
         resp.state_set = std::move(delta.set_keys);
@@ -843,26 +1047,50 @@ private:
         resp.state_total = state.kv_count();
 
         size_t total_limit = cfg_.max_output_bytes;
+        size_t diag_budget = total_limit / 2;
         size_t diag_bytes = 0;
-        for (const auto& d : resp.diagnostics) diag_bytes += d.message.size() + d.fixit.size() + 32;
-        size_t remaining = (diag_bytes < total_limit) ? (total_limit - diag_bytes) : (total_limit / 4);
+        size_t keep_diags = 0;
+        for (const auto& d : resp.diagnostics) {
+            size_t sz = d.file.size() + d.severity.size() + d.message.size() + d.label.size() + d.fixit.size() + 24;
+            if (keep_diags >= 25 || (keep_diags > 0 && diag_bytes + sz > diag_budget)) break;
+            diag_bytes += sz;
+            ++keep_diags;
+        }
+        if (keep_diags < resp.diagnostics.size()) {
+            size_t dropped = resp.diagnostics.size() - keep_diags;
+            resp.diagnostics.resize(keep_diags);
+            Diagnostic more;
+            more.severity = "note";
+            more.message = std::to_string(dropped) + " more diagnostics omitted";
+            diag_bytes += more.message.size() + 16;
+            resp.diagnostics.push_back(std::move(more));
+        }
+
+        size_t remaining = (diag_bytes < total_limit) ? (total_limit - diag_bytes) : 0;
 
         auto cap_field = [&](std::string& field, std::string_view tag, size_t budget) {
             if (field.size() <= budget) return;
             std::string art = fs::spill_artifact(
                 tools_.artifact_dir(), tag, field, cfg_.max_artifacts, cfg_.max_artifact_total_bytes);
-            size_t omitted = 0;
-            field = fs::truncate_head_tail(field, budget, omitted);
+            std::string trailer;
             if (!art.empty()) {
                 resp.artifacts.push_back(art);
-                field += "\n[full " + std::string(tag) + ": " + art + "]";
+                trailer = "\n[full " + std::string(tag) + ": " + art + "]";
             }
+            size_t slice_budget = (trailer.size() < budget) ? (budget - trailer.size()) : 0;
+            size_t omitted = 0;
+            field = fs::truncate_head_tail(field, slice_budget, omitted) + trailer;
         };
+
+        size_t err_cap = std::min<size_t>(2048, remaining / 4);
+        if (resp.error.size() > err_cap) {
+            cap_field(resp.error, "error", err_cap);
+        }
+        remaining = (resp.error.size() < remaining) ? (remaining - resp.error.size()) : 0;
 
         size_t out_budget = resp.stderr_text.empty() ? remaining : (remaining * 2) / 3;
         size_t err_budget = remaining > out_budget ? remaining - out_budget : remaining / 3;
         if (resp.stdout_text.size() <= out_budget && resp.stderr_text.size() > err_budget) {
-            // Reclaim unused stdout budget for stderr.
             err_budget = remaining - resp.stdout_text.size();
         } else if (resp.stderr_text.size() <= err_budget && resp.stdout_text.size() > out_budget) {
             out_budget = remaining - resp.stderr_text.size();
@@ -870,17 +1098,6 @@ private:
 
         cap_field(resp.stdout_text, "stdout", out_budget);
         cap_field(resp.stderr_text, "stderr", err_budget);
-        if (resp.error.size() > 2048) {
-            cap_field(resp.error, "error", 2048);
-        }
-        if (resp.diagnostics.size() > 25) {
-            size_t dropped = resp.diagnostics.size() - 25;
-            resp.diagnostics.resize(25);
-            Diagnostic more;
-            more.severity = "note";
-            more.message = std::to_string(dropped) + " more diagnostics omitted";
-            resp.diagnostics.push_back(std::move(more));
-        }
     }
 
     static void finalize_total(EvalResponse& resp, std::chrono::steady_clock::time_point t0) {

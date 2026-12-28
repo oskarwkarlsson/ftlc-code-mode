@@ -21,7 +21,7 @@
 
 namespace cm::fs {
 
-inline bool mkdir_p(const std::string& path, mode_t mode = 0755) {
+inline bool mkdir_p(const std::string& path, mode_t mode = 0700) {
     if (path.empty()) return false;
     std::string cur;
     cur.reserve(path.size());
@@ -66,7 +66,8 @@ inline std::string join_path(std::string_view a, std::string_view b) {
 }
 
 inline bool read_file(const std::string& path, std::string& out, std::string& err, size_t max_bytes = 64 * 1024 * 1024) {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK prevents blocking forever on FIFOs/devices before fstat().
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         err = "cannot open '" + path + "': " + std::strerror(errno);
         return false;
@@ -77,8 +78,8 @@ inline bool read_file(const std::string& path, std::string& out, std::string& er
         close(fd);
         return false;
     }
-    if (S_ISDIR(st.st_mode)) {
-        err = "'" + path + "' is a directory";
+    if (!S_ISREG(st.st_mode)) {
+        err = "'" + path + "' is not a regular file";
         close(fd);
         return false;
     }
@@ -107,16 +108,26 @@ inline bool read_file(const std::string& path, std::string& out, std::string& er
     return true;
 }
 
-inline bool write_atomic(const std::string& path, std::string_view data, std::string& err, mode_t mode = 0644) {
+inline bool write_atomic(const std::string& path,
+                         std::string_view data,
+                         std::string& err,
+                         mode_t mode = 0644,
+                         bool preserve_mode = false) {
+    if (preserve_mode) {
+        struct stat st {};
+        if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            mode = st.st_mode & 07777;
+        }
+    }
     std::string dir = parent_dir(path);
-    if (!mkdir_p(dir)) {
+    if (!mkdir_p(dir, 0755)) {
         err = "cannot create directory '" + dir + "': " + std::strerror(errno);
         return false;
     }
     std::string tmpl = path + ".tmp.XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
-    int fd = mkstemp(buf.data());
+    int fd = mkostemp(buf.data(), O_CLOEXEC);
     if (fd < 0) {
         err = "cannot create temp file for '" + path + "': " + std::strerror(errno);
         return false;
@@ -226,8 +237,13 @@ inline bool resolve_writable_confined(const std::string& workspace,
         if (final_path.back() != '/') final_path.push_back('/');
         final_path += *it;
     }
-    if (!is_within(workspace, final_path)) {
-        err = "path escapes workspace: " + std::string(raw);
+    if (final_path == workspace || !is_within(workspace, final_path)) {
+        err = "path escapes workspace or targets workspace root: " + std::string(raw);
+        return false;
+    }
+    struct stat st {};
+    if (lstat(final_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        err = "target path is a directory: " + std::string(raw);
         return false;
     }
     out = std::move(final_path);
@@ -243,7 +259,7 @@ inline std::string rel_path(std::string_view workspace, std::string_view abs) {
     return std::string(abs);
 }
 
-// 2-hex-char FNV-1a hash of trimmed line content (matches py-codemode hashline concept).
+// 2-hex-char FNV-1a hash of line content (strips trailing \r only).
 inline std::string line_hash(std::string_view line) {
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     uint32_t h = 2166136261u;
@@ -321,8 +337,10 @@ inline std::string clean_terminal_output(std::string_view raw) {
                 i += 2;
                 continue;
             }
-            // Carriage-return overwrite on the same line: drop back to line_start.
-            out.resize(line_start);
+            if (i + 1 < raw.size()) {
+                // Carriage-return overwrite on the same line: drop back to line_start.
+                out.resize(line_start);
+            }
             ++i;
             continue;
         }
@@ -339,18 +357,23 @@ inline std::string truncate_head_tail(std::string_view text, size_t max_bytes, s
         omitted_bytes = 0;
         return std::string(text);
     }
-    if (max_bytes < 64) {
-        omitted_bytes = text.size() - max_bytes;
-        return std::string(text.substr(0, max_bytes));
+    if (max_bytes < 96) {
+        size_t cut = max_bytes;
+        while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+        omitted_bytes = text.size() - cut;
+        return std::string(text.substr(0, cut));
     }
-    size_t tail_budget = std::min<size_t>(max_bytes / 3, 4096);
-    size_t head_budget = max_bytes - tail_budget;
+    // Reserve space for the omission marker so returned string stays <= max_bytes.
+    constexpr size_t kMarkerReserve = 48;
+    size_t content_budget = max_bytes - kMarkerReserve;
+    size_t tail_budget = std::min<size_t>(content_budget / 3, 4096);
+    size_t head_budget = content_budget - tail_budget;
 
     size_t head_end = text.rfind('\n', head_budget);
     if (head_end == std::string_view::npos || head_end < head_budget / 2) {
         head_end = head_budget;
         while (head_end > 0 && (static_cast<unsigned char>(text[head_end]) & 0xC0) == 0x80) --head_end;
-    } else {
+    } else if (head_end < head_budget) {
         ++head_end;
     }
 
@@ -362,14 +385,21 @@ inline std::string truncate_head_tail(std::string_view text, size_t max_bytes, s
         while (tail_pos < text.size() && (static_cast<unsigned char>(text[tail_pos]) & 0xC0) == 0x80) ++tail_pos;
     }
     if (tail_pos <= head_end) {
-        omitted_bytes = 0;
-        return std::string(text);
+        tail_pos = text.size() - tail_budget;
+        while (tail_pos < text.size() && (static_cast<unsigned char>(text[tail_pos]) & 0xC0) == 0x80) ++tail_pos;
+    }
+    if (tail_pos <= head_end) {
+        size_t cut = std::min(content_budget, text.size());
+        while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+        omitted_bytes = text.size() - cut;
+        return std::string(text.substr(0, cut));
     }
     omitted_bytes = tail_pos - head_end;
+    std::string marker = "\n... [" + std::to_string(omitted_bytes) + " bytes omitted] ...\n";
     std::string out;
-    out.reserve(head_end + (text.size() - tail_pos) + 64);
+    out.reserve(head_end + marker.size() + (text.size() - tail_pos));
     out.append(text.substr(0, head_end));
-    out += "\n... [" + std::to_string(omitted_bytes) + " bytes omitted] ...\n";
+    out += marker;
     out.append(text.substr(tail_pos));
     return out;
 }
@@ -414,49 +444,74 @@ inline std::string spill_artifact(const std::string& artifact_dir,
                                   std::string_view tag,
                                   std::string_view text,
                                   size_t max_files,
-                                  size_t max_total_bytes) {
+                                  size_t max_total_bytes,
+                                  std::string_view ext = "log") {
     mkdir_p(artifact_dir);
+    std::string safe_ext;
+    for (char c : ext) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            safe_ext.push_back(c);
+            if (safe_ext.size() >= 8) break;
+        }
+    }
+    if (safe_ext.empty()) safe_ext = "log";
     std::string h = ftl::sha256_hex(text).substr(0, 12);
-    std::string path = artifact_dir + "/" + std::string(tag) + "-" + h + ".log";
+    std::string path = artifact_dir + "/" + std::string(tag) + "-" + h + "." + safe_ext;
     std::string err;
     if (!write_atomic(path, text, err, 0600)) return "";
     evict_artifacts(artifact_dir, max_files, max_total_bytes);
     return path;
 }
 
-inline bool match_glob(std::string_view pattern, std::string_view path) {
-    // Support '**/' as zero or more directories.
-    std::string pat(pattern);
-    std::string p(path);
-    if (pat.empty()) return true;
-    size_t ds = pat.find("**/");
-    if (ds != std::string::npos) {
-        std::string_view prefix(pat.data(), ds);
-        std::string_view suffix(pat.data() + ds + 3, pat.size() - ds - 3);
-        if (!prefix.empty() && !std::string_view(p).starts_with(prefix)) return false;
-        std::string_view rest = std::string_view(p).substr(prefix.size());
-        if (match_glob(suffix, rest)) return true;
-        size_t pos = 0;
-        while ((pos = rest.find('/', pos)) != std::string_view::npos) {
-            if (match_glob(suffix, rest.substr(pos + 1))) return true;
-            ++pos;
+inline std::vector<std::string_view> split_segments(std::string_view s) {
+    std::vector<std::string_view> out;
+    size_t start = 0;
+    while (start <= s.size()) {
+        size_t slash = s.find('/', start);
+        if (slash == std::string_view::npos) {
+            out.push_back(s.substr(start));
+            break;
         }
-        return false;
+        out.push_back(s.substr(start, slash - start));
+        start = slash + 1;
     }
-    if (pat.contains("**")) {
-        std::string simple;
-        for (size_t i = 0; i < pat.size(); ++i) {
-            if (pat[i] == '*' && i + 1 < pat.size() && pat[i + 1] == '*') {
-                simple.push_back('*');
-                ++i;
-            } else {
-                simple.push_back(pat[i]);
+    return out;
+}
+
+inline bool match_glob(std::string_view pattern, std::string_view path) {
+    if (pattern.empty()) return true;
+    // Bare patterns without '/' (e.g. "*.hpp", "*.py") match the basename at any depth.
+    if (!pattern.contains('/')) {
+        std::string p(pattern);
+        size_t slash = path.rfind('/');
+        std::string_view base = (slash == std::string_view::npos) ? path : path.substr(slash + 1);
+        std::string b(base);
+        return fnmatch(p.c_str(), b.c_str(), FNM_PATHNAME) == 0;
+    }
+    auto pat_segs = split_segments(pattern);
+    auto path_segs = split_segments(path);
+    size_t m = pat_segs.size();
+    size_t n = path_segs.size();
+    // DP avoids exponential backtracking on repeated '**' segments and enforces '/' boundaries.
+    std::vector<uint8_t> dp((m + 1) * (n + 1), 0);
+    auto at = [&](size_t i, size_t j) -> uint8_t& { return dp[i * (n + 1) + j]; };
+    at(0, 0) = 1;
+    for (size_t i = 1; i <= m; ++i) {
+        if (pat_segs[i - 1] == "**") at(i, 0) = at(i - 1, 0);
+    }
+    for (size_t i = 1; i <= m; ++i) {
+        std::string pseg(pat_segs[i - 1]);
+        bool is_starstar = (pseg == "**");
+        for (size_t j = 1; j <= n; ++j) {
+            if (is_starstar) {
+                at(i, j) = (at(i - 1, j) || at(i, j - 1)) ? 1 : 0;
+            } else if (at(i - 1, j - 1)) {
+                std::string tseg(path_segs[j - 1]);
+                if (fnmatch(pseg.c_str(), tseg.c_str(), FNM_PATHNAME) == 0) at(i, j) = 1;
             }
         }
-        return fnmatch(simple.c_str(), p.c_str(), 0) == 0;
     }
-    int flags = pat.contains('/') ? FNM_PATHNAME : 0;
-    return fnmatch(pat.c_str(), p.c_str(), flags) == 0;
+    return at(m, n) != 0;
 }
 
 inline bool is_ignored_dir(std::string_view name) {
@@ -465,8 +520,7 @@ inline bool is_ignored_dir(std::string_view name) {
            name == ".mypy_cache";
 }
 
-inline void walk_files(const std::string& root,
-                       const std::string& cur,
+inline void walk_files(const std::string& cur,
                        std::vector<std::string>& out,
                        size_t max_files = 20000) {
     if (out.size() >= max_files) return;
@@ -495,7 +549,7 @@ inline void walk_files(const std::string& root,
     std::sort(dirs.begin(), dirs.end());
     for (const auto& sub : dirs) {
         if (out.size() >= max_files) return;
-        walk_files(root, sub, out, max_files);
+        walk_files(sub, out, max_files);
     }
 }
 

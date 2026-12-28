@@ -4,10 +4,12 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -19,7 +21,8 @@ namespace cm::proc {
 struct RunResult {
     int exit_code = -1;
     bool timed_out = false;
-    bool ok() const { return exit_code == 0 && !timed_out; }
+    bool cancelled = false;
+    bool ok() const { return exit_code == 0 && !timed_out && !cancelled; }
     std::string out;
     std::string err;
     int64_t elapsed_ms = 0;
@@ -36,16 +39,62 @@ inline int decode_wait_status(int ws) {
     return -1;
 }
 
-// Poll-based subprocess execution with ZERO sleep-poll loops and process-group
-// SIGINT -> SIGKILL escalation on timeout.
+inline std::string resolve_executable(const std::string& cmd, const std::vector<std::string>& envp) {
+    if (cmd.empty() || cmd.contains('/')) return cmd;
+    for (const auto& e : envp) {
+        if (!e.starts_with("PATH=")) continue;
+        std::string_view pval(e.data() + 5, e.size() - 5);
+        size_t start = 0;
+        while (start <= pval.size()) {
+            size_t sep = pval.find(':', start);
+            std::string_view dir =
+                (sep == std::string_view::npos) ? pval.substr(start) : pval.substr(start, sep - start);
+            if (!dir.empty()) {
+                std::string full(dir);
+                if (full.back() != '/') full.push_back('/');
+                full += cmd;
+                struct stat st {};
+                if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(full.c_str(), X_OK) == 0) {
+                    return full;
+                }
+            }
+            if (sep == std::string_view::npos) break;
+            start = sep + 1;
+        }
+        break;
+    }
+    return "";
+}
+
+// Ensure fd is >= 3 so dup2 onto 0/1/2 cannot alias pipe fds.
+inline int dup_above_stdio(int fd) {
+    if (fd >= 3) return fd;
+    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    close(fd);
+    return nfd;
+}
+
+// Poll-based subprocess execution:
+// - Pre-resolves executable, argv, and envp BEFORE fork() (async-signal-safe child).
+// - Never executes bare command names from cwd.
+// - Escalates SIGINT -> SIGKILL on -pgid even if direct child exited while grandchildren hold pipes open.
 inline RunResult run(const std::vector<std::string>& argv,
                      const std::string& cwd,
                      const std::vector<std::string>& envp,
                      int64_t timeout_ms = 30000,
-                     size_t max_capture_bytes = 4 * 1024 * 1024) {
+                     size_t max_capture_bytes = 4 * 1024 * 1024,
+                     std::atomic<bool>* cancel = nullptr) {
     RunResult res;
     if (argv.empty()) {
         res.err = "empty command";
+        return res;
+    }
+    int64_t eff_timeout_ms = (timeout_ms > 0) ? timeout_ms : 30000;
+
+    std::string exe = resolve_executable(argv[0], envp);
+    if (exe.empty()) {
+        res.exit_code = 127;
+        res.err = "command not found: " + argv[0];
         return res;
     }
 
@@ -61,6 +110,31 @@ inline RunResult run(const std::vector<std::string>& argv,
         res.err = std::string("pipe2 stderr failed: ") + std::strerror(errno);
         return res;
     }
+    out_pipe[0] = dup_above_stdio(out_pipe[0]);
+    out_pipe[1] = dup_above_stdio(out_pipe[1]);
+    err_pipe[0] = dup_above_stdio(err_pipe[0]);
+    err_pipe[1] = dup_above_stdio(err_pipe[1]);
+    if (out_pipe[0] < 0 || out_pipe[1] < 0 || err_pipe[0] < 0 || err_pipe[1] < 0) {
+        for (int fd : {out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]}) {
+            if (fd >= 0) close(fd);
+        }
+        res.err = std::string("fcntl F_DUPFD_CLOEXEC failed: ") + std::strerror(errno);
+        return res;
+    }
+
+    // Pre-build C arrays BEFORE fork() so child performs zero heap allocations.
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+    cargv.push_back(nullptr);
+
+    std::vector<char*> cenv;
+    cenv.reserve(envp.size() + 1);
+    for (const auto& e : envp) cenv.push_back(const_cast<char*>(e.c_str()));
+    cenv.push_back(nullptr);
+
+    const char* c_exe = exe.c_str();
+    const char* c_cwd = cwd.empty() ? nullptr : cwd.c_str();
 
     auto t0 = std::chrono::steady_clock::now();
     pid_t pid = fork();
@@ -75,52 +149,20 @@ inline RunResult run(const std::vector<std::string>& argv,
 
     if (pid == 0) {
         (void)setpgid(0, 0);
+        // Restore default SIGPIPE so child pipelines (e.g. `yes | head -n 3`) behave normally.
+        (void)signal(SIGPIPE, SIG_DFL);
         int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
+        if (devnull < 0) _exit(126);
+        if (devnull != STDIN_FILENO) {
+            if (dup2(devnull, STDIN_FILENO) < 0) _exit(126);
             close(devnull);
         }
-        dup2(out_pipe[1], STDOUT_FILENO);
-        dup2(err_pipe[1], STDERR_FILENO);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
-        if (!cwd.empty() && chdir(cwd.c_str()) != 0) _exit(126);
-
-        std::vector<char*> cargv;
-        cargv.reserve(argv.size() + 1);
-        for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
-        cargv.push_back(nullptr);
-
-        std::vector<char*> cenv;
-        cenv.reserve(envp.size() + 1);
-        for (const auto& e : envp) cenv.push_back(const_cast<char*>(e.c_str()));
-        cenv.push_back(nullptr);
-
-        execve(cargv[0], cargv.data(), cenv.data());
-        // If not an absolute path, fall back to PATH lookup with scrubbed env.
-        if (!argv[0].empty() && !argv[0].contains('/')) {
-            for (const auto& e : envp) {
-                if (e.starts_with("PATH=")) {
-                    std::string pval = e.substr(5);
-                    size_t start = 0;
-                    while (start <= pval.size()) {
-                        size_t sep = pval.find(':', start);
-                        std::string dir = (sep == std::string::npos) ? pval.substr(start) : pval.substr(start, sep - start);
-                        if (!dir.empty()) {
-                            std::string full = dir + "/" + argv[0];
-                            execve(full.c_str(), cargv.data(), cenv.data());
-                        }
-                        if (sep == std::string::npos) break;
-                        start = sep + 1;
-                    }
-                    break;
-                }
-            }
-        }
-        const char* msg = "exec failed\n";
-        (void)!write(STDERR_FILENO, msg, std::strlen(msg));
+        if (dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(126);
+        if (dup2(err_pipe[1], STDERR_FILENO) < 0) _exit(126);
+        if (c_cwd && chdir(c_cwd) != 0) _exit(126);
+        execve(c_exe, cargv.data(), cenv.data());
+        const char msg[] = "exec failed\n";
+        (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
         _exit(127);
     }
 
@@ -134,11 +176,13 @@ inline RunResult run(const std::vector<std::string>& argv,
     bool open_fd[2] = {true, true};
     bool sent_int = false;
     bool sent_kill = false;
-    auto deadline = t0 + std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 30000);
-    auto kill_at = deadline + std::chrono::milliseconds(500);
+    auto deadline = t0 + std::chrono::milliseconds(eff_timeout_ms);
+    auto kill_at = deadline;
+    auto give_up_at = deadline;
     char buf[16384];
     int ws = 0;
     bool reaped = false;
+    int reap_wait_ms = 1;
 
     auto drain_one = [&](int idx) {
         if (!open_fd[idx]) return;
@@ -174,8 +218,11 @@ inline RunResult run(const std::vector<std::string>& argv,
                 reaped = true;
             }
         }
-        if (timeout_ms > 0 && !reaped && now >= deadline) {
-            res.timed_out = true;
+        bool want_cancel = (cancel && cancel->load(std::memory_order_relaxed));
+        bool over_deadline = (now >= deadline);
+        if ((want_cancel || over_deadline) && (open_fd[0] || open_fd[1] || !reaped)) {
+            if (want_cancel) res.cancelled = true;
+            else res.timed_out = true;
             if (!sent_int) {
                 sent_int = true;
                 (void)kill(-pid, SIGINT);
@@ -183,22 +230,23 @@ inline RunResult run(const std::vector<std::string>& argv,
             } else if (!sent_kill && now >= kill_at) {
                 sent_kill = true;
                 (void)kill(-pid, SIGKILL);
+                give_up_at = now + std::chrono::milliseconds(500);
+            } else if (sent_kill && now >= give_up_at) {
+                // Stop waiting on unkillable/D-state processes or leaked pipe handles.
+                break;
             }
         }
 
         if (!open_fd[0] && !open_fd[1]) {
             if (reaped) break;
-            // Pipes closed but child not reaped yet: wait boundedly via waitpid or short poll.
-            int rem_ms = 50;
-            if (!sent_int && timeout_ms > 0) {
-                auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                rem_ms = static_cast<int>(std::clamp<int64_t>(diff, 1, 50));
-            } else if (!sent_kill && timeout_ms > 0) {
-                auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(kill_at - now).count();
-                rem_ms = static_cast<int>(std::clamp<int64_t>(diff, 1, 50));
-            }
             struct pollfd none{};
+            int rem_ms = reap_wait_ms;
+            if (!sent_int) {
+                auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                rem_ms = static_cast<int>(std::clamp<int64_t>(diff, 1, reap_wait_ms));
+            }
             (void)poll(&none, 0, rem_ms);
+            reap_wait_ms = std::min(reap_wait_ms * 2, 25);
             continue;
         }
 
@@ -213,11 +261,16 @@ inline RunResult run(const std::vector<std::string>& argv,
                 ++nfds;
             }
         }
-        int poll_ms = 250;
-        if (timeout_ms > 0 && !reaped) {
-            auto target = sent_int ? kill_at : deadline;
-            auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
-            poll_ms = static_cast<int>(std::clamp<int64_t>(diff, 1, 250));
+        int poll_ms = 50;
+        if (!sent_int) {
+            auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            poll_ms = static_cast<int>(std::clamp<int64_t>(diff, 1, cancel ? 25 : 250));
+        } else if (!sent_kill) {
+            auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(kill_at - now).count();
+            poll_ms = static_cast<int>(std::clamp<int64_t>(diff, 1, 50));
+        } else {
+            auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(give_up_at - now).count();
+            poll_ms = static_cast<int>(std::clamp<int64_t>(diff, 1, 50));
         }
         int pr = poll(pfds, nfds, poll_ms);
         if (pr > 0) {

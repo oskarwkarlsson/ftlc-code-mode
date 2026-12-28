@@ -11,7 +11,7 @@ It combines the best lessons from `py-codemode` and FTLC:
 - **Cross-cell persistence (without `dlopen`):** Because FTLC emits static executables only, sessions persist data in a host-side KV store (`cm::state_put` / `state_get` / `state_del` / `state_keys`) and shared structs/helpers via `ftlc_def`.
 - **Context-first by design:**
   - MCP responses emit compact `content[0].text` only (no duplicate `structuredContent` JSON unless `--mcp-structured` is set).
-  - Single **total** output budget (`--max-output-bytes`, default 16 KiB) shared across `stdout`, `stderr`, and compiler diagnostics, with line-boundary head+tail spilling to LRU-evicted artifact files.
+  - Single **total** output budget (`--max-output-bytes`, default 16 KiB) shared across diagnostics, `error`, `stdout`, and `stderr`, with line-boundary head+tail spilling to FIFO (oldest-written) evicted artifact files.
   - Automatic ANSI escape stripping and `\r` progress-bar collapsing.
   - Per-line length cap on `grep` (default 300 chars) so minified files can't blow up context.
   - Delta-only `state` footer (`state +k1 -k2`) instead of repeating all keys every turn.
@@ -71,12 +71,12 @@ Automatically included in every cell:
 | `cm::read(path, start_line=0, end_line=0, hashed=-1)` | Read workspace files or spilled artifacts (optional `line:hh\|` anchors). |
 | `cm::write(path, content)` | Atomic workspace file write. |
 | `cm::edit(path, old, new, replace_all=false)` | Exact string replacement (rejects missing/ambiguous targets). |
-| `cm::patch_lines(path, ops)` | Atomic bottom-up hash-verified line edits with `±3` line stale-hash recovery. |
+| `cm::patch_lines(path, ops)` | Atomic bottom-up hash-verified line edits (rejects stale anchors with `±3` lines of fresh context). |
 | `cm::glob(pattern, limit=200)` | Globstar (`**`) file listing skipping `.git`, `target`, `node_modules`, `.venv`, etc. |
 | `cm::grep_json(pattern, path="", glob="", limit=100, hashed=-1)` | Regex search with per-line length cap. |
 | `cm::sh(cmd, cwd="", timeout_ms=0)` | Scrubbed-env shell command returning `{code, ok, timed_out, elapsed_ms, stdout_str, stderr_str}`. |
 | `cm::state_get/put/del/keys` | Host-persisted cross-cell KV store. |
-| `cm::artifact_write(tag, content)` | Persist large blobs to artifact storage and return the path. |
+| `cm::artifact_write(tag, content, ext="log")` | Persist large data or visualizations (e.g. `"svg"`, `"html"`, `"csv"`) to artifact storage and return the path. For binary files (e.g. PNG), write directly to `CM_ARTIFACT_DIR`. |
 | `cm::parallel(fn1, fn2, ...)` | Run callables concurrently on native `std::thread`s. |
 | `cm::show(val)` | Debug-print any value using `ftl::debug_string`. |
 | `ftl::sha256_hex(s)` | Built-in FTLC SHA-256 helper. |
@@ -90,6 +90,6 @@ python3 bench/bench.py
 
 ## Security Model
 
-- All file/shell operations are confined to `--workspace` (artifact reads allowed inside the runtime artifact dir).
+- All file tools (`read`, `write`, `edit`, `patch_lines`, `glob`, `grep_json`) and `cm::sh()` `cwd` are confined to `--workspace` (artifact reads allowed inside the runtime artifact dir). `cm::sh()` itself runs `/bin/sh -c` without an OS sandbox; pass `--no-shell` to disable it.
 - Secrets (`AWS_*`, `OPENAI_*`, `ANTHROPIC_*`, `GITHUB_TOKEN`, etc.) are stripped from both cells and `cm::sh()`; pass explicit names with `--allow-env <VAR>`.
-- Subprocesses run in isolated process groups for clean `SIGINT` → `SIGKILL` timeout cleanup.
+- Subprocesses run in isolated process groups for clean `SIGINT` → `SIGKILL` timeout cleanup (including background grandchildren holding pipes open).

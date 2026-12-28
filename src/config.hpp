@@ -1,5 +1,6 @@
 #pragma once
 
+#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -49,7 +50,9 @@ inline bool parse_hashline_mode(std::string_view s, HashlineMode& out) {
 inline std::string canonicalize_dir(const std::string& path) {
     char buf[PATH_MAX];
     if (realpath(path.c_str(), buf)) return std::string(buf);
-    return path;
+    std::string out = path;
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
 }
 
 inline std::string env_or(const char* name, std::string_view fallback = "") {
@@ -60,11 +63,12 @@ inline std::string env_or(const char* name, std::string_view fallback = "") {
 inline std::string default_runtime_dir(const std::string& workspace) {
     std::string base = env_or("XDG_RUNTIME_DIR");
     if (base.empty()) base = env_or("XDG_CACHE_HOME");
+    std::string id = ftl::sha256_hex(workspace).substr(0, 16);
     if (base.empty()) {
         std::string home = env_or("HOME");
-        base = home.empty() ? "/tmp" : (home + "/.cache");
+        if (!home.empty()) base = home + "/.cache";
+        else return "/tmp/ftlc-code-mode-" + std::to_string(getuid()) + "/" + id;
     }
-    std::string id = ftl::sha256_hex(workspace).substr(0, 16);
     return base + "/ftlc-code-mode/" + id;
 }
 
@@ -72,9 +76,15 @@ inline std::string default_cache_dir() {
     std::string base = env_or("XDG_CACHE_HOME");
     if (base.empty()) {
         std::string home = env_or("HOME");
-        base = home.empty() ? "/tmp" : (home + "/.cache");
+        if (!home.empty()) base = home + "/.cache";
+        else return "/tmp/ftlc-code-mode-" + std::to_string(getuid()) + "/builds";
     }
     return base + "/ftlc-code-mode/builds";
+}
+
+inline bool is_exec_file(const std::string& path) {
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(path.c_str(), X_OK) == 0;
 }
 
 inline std::string find_ftlc(const std::string& explicit_path) {
@@ -83,7 +93,7 @@ inline std::string find_ftlc(const std::string& explicit_path) {
     std::string home = env_or("HOME");
     if (!home.empty()) {
         std::string local = home + "/.local/bin/ftlc";
-        if (access(local.c_str(), X_OK) == 0) return local;
+        if (is_exec_file(local)) return local;
     }
     std::string path_env = env_or("PATH");
     size_t start = 0;
@@ -93,7 +103,7 @@ inline std::string find_ftlc(const std::string& explicit_path) {
             (sep == std::string::npos) ? std::string_view(path_env).substr(start) : std::string_view(path_env).substr(start, sep - start);
         if (!dir.empty()) {
             std::string cand = std::string(dir) + "/ftlc";
-            if (access(cand.c_str(), X_OK) == 0) return cand;
+            if (is_exec_file(cand)) return cand;
         }
         if (sep == std::string::npos) break;
         start = sep + 1;
@@ -157,6 +167,7 @@ struct Config {
     size_t max_cache_files = 256;
     size_t max_cache_bytes = 512 * 1024 * 1024;
     HashlineMode hashline = HashlineMode::OptIn;
+    bool hashline_from_cli = false;
     bool allow_shell = true;
     bool cache_enabled = true;
     bool mcp_structured = false;
@@ -171,9 +182,11 @@ struct Config {
             if (const char* ev = std::getenv("FTLC_CM_SOCKET"); ev && *ev) socket_path = ev;
             else socket_path = runtime_dir + "/daemon.sock";
         }
-        if (const char* ev = std::getenv("FTLC_CM_HASHLINE"); ev && *ev) {
-            HashlineMode m = hashline;
-            if (parse_hashline_mode(ev, m)) hashline = m;
+        if (!hashline_from_cli) {
+            if (const char* ev = std::getenv("FTLC_CM_HASHLINE"); ev && *ev) {
+                HashlineMode m = hashline;
+                if (parse_hashline_mode(ev, m)) hashline = m;
+            }
         }
     }
 };

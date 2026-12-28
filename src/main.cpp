@@ -1,3 +1,5 @@
+#include <signal.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -31,7 +33,7 @@ void print_usage() {
         "      --socket <path>         Daemon Unix socket path\n"
         "      --cache-dir <dir>       Build cache directory\n"
         "      --session <name>        Session name (default: default)\n"
-        "      --opt <0|2|3|s>         Optimization level (default: 3)\n"
+        "      --opt <0|1|2|3|s|z>     Optimization level (default: 3)\n"
         "      --timeout-ms <ms>       Per-eval timeout (default: 30000)\n"
         "      --max-output-bytes <n>  Total output budget (default: 16384)\n"
         "      --hashline <mode>       off | opt-in | default (default: opt-in)\n"
@@ -58,9 +60,25 @@ std::string read_stdin_all() {
     return out;
 }
 
+bool parse_pos_int64(const char* raw, int64_t& out) {
+    if (!raw || !*raw) return false;
+    char* end = nullptr;
+    errno = 0;
+    long long v = std::strtoll(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' || v <= 0) return false;
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+bool is_valid_opt(std::string_view o) {
+    return o == "0" || o == "1" || o == "2" || o == "3" || o == "s" || o == "z";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Ignore SIGPIPE so closed MCP stdout returns EPIPE instead of killing the process asynchronously.
+    (void)signal(SIGPIPE, SIG_IGN);
     if (argc < 2) {
         print_usage();
         return 2;
@@ -97,14 +115,32 @@ int main(int argc, char** argv) {
         else if (a == "--socket") cfg.socket_path = need(a);
         else if (a == "--cache-dir") cfg.cache_dir = need(a);
         else if (a == "--session") session = need(a);
-        else if (a == "--opt") opt_override = need(a);
-        else if (a == "--timeout-ms") cfg.timeout_ms = std::atoll(need(a));
-        else if (a == "--max-output-bytes") cfg.max_output_bytes = static_cast<size_t>(std::atoll(need(a)));
-        else if (a == "--hashline") {
+        else if (a == "--opt") {
+            opt_override = need(a);
+            if (!is_valid_opt(opt_override)) {
+                std::fprintf(stderr, "invalid --opt value '%s' (expected 0, 1, 2, 3, s, or z)\n", opt_override.c_str());
+                return 2;
+            }
+        } else if (a == "--timeout-ms") {
+            int64_t v = 0;
+            if (!parse_pos_int64(need(a), v)) {
+                std::fprintf(stderr, "invalid --timeout-ms (expected positive integer)\n");
+                return 2;
+            }
+            cfg.timeout_ms = v;
+        } else if (a == "--max-output-bytes") {
+            int64_t v = 0;
+            if (!parse_pos_int64(need(a), v) || v < 256) {
+                std::fprintf(stderr, "invalid --max-output-bytes (expected integer >= 256)\n");
+                return 2;
+            }
+            cfg.max_output_bytes = static_cast<size_t>(v);
+        } else if (a == "--hashline") {
             if (!cm::parse_hashline_mode(need(a), cfg.hashline)) {
                 std::fprintf(stderr, "invalid --hashline mode (expected off, opt-in, or default)\n");
                 return 2;
             }
+            cfg.hashline_from_cli = true;
         } else if (a == "--allow-env") cfg.allow_env.emplace_back(need(a));
         else if (a == "--no-shell") cfg.allow_shell = false;
         else if (a == "--no-cache") cfg.cache_enabled = false;
@@ -122,6 +158,9 @@ int main(int argc, char** argv) {
         } else if (a == "--") {
             for (int j = i + 1; j < argc; ++j) pos_args.emplace_back(argv[j]);
             break;
+        } else if (a.size() > 1 && a.starts_with("-")) {
+            std::fprintf(stderr, "unknown option: %.*s\n", static_cast<int>(a.size()), a.data());
+            return 2;
         } else {
             pos_args.emplace_back(a);
         }
@@ -234,9 +273,12 @@ int main(int argc, char** argv) {
 
         cm::json::Value resp_j;
         cm::EvalResponse res;
-        if (cm::daemon::send_request(cfg.socket_path, req, resp_j, err)) {
+        int connect_errno = 0;
+        int64_t t_sec = std::max<int64_t>(1, cfg.timeout_ms / 1000);
+        int recv_timeout_sec = static_cast<int>(diff_opt ? (2 * t_sec + 90) : (t_sec + 90));
+        if (cm::daemon::send_request(cfg.socket_path, req, resp_j, err, &connect_errno, recv_timeout_sec)) {
             res = cm::EvalResponse::from_json(resp_j);
-        } else {
+        } else if (connect_errno == ENOENT || connect_errno == ECONNREFUSED) {
             cm::EvalEngine engine(cfg);
             cm::EvalRequest er;
             er.code = code;
@@ -249,6 +291,10 @@ int main(int argc, char** argv) {
             er.extra_check = wall;
             er.ubsan = ubsan;
             res = engine.eval(er);
+        } else {
+            std::fprintf(stderr, "ftlc-code-mode: daemon request failed (%s); refusing unsafe standalone re-run\n",
+                         err.c_str());
+            return 1;
         }
 
         if (json_out) {

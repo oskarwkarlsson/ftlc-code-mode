@@ -86,8 +86,8 @@ struct Value {
 
     const Value* get(std::string_view key) const {
         if (kind != Kind::Object) return nullptr;
-        for (const auto& m : obj) {
-            if (m.first == key) return &m.second;
+        for (auto it = obj.rbegin(); it != obj.rend(); ++it) {
+            if (it->first == key) return &it->second;
         }
         return nullptr;
     }
@@ -107,7 +107,12 @@ struct Value {
         const Value* v = get(key);
         if (!v) return std::nullopt;
         if (v->kind == Kind::Int) return v->i;
-        if (v->kind == Kind::Float) return static_cast<int64_t>(v->f);
+        if (v->kind == Kind::Float) {
+            if (!std::isfinite(v->f)) return std::nullopt;
+            // Exact safe bounds for double -> int64_t conversion.
+            if (v->f < -9223372036854775808.0 || v->f >= 9223372036854775808.0) return std::nullopt;
+            return static_cast<int64_t>(v->f);
+        }
         return std::nullopt;
     }
 
@@ -128,22 +133,54 @@ struct Value {
 
 inline void append_escaped(std::string& out, std::string_view s) {
     out.push_back('"');
-    for (unsigned char c : s) {
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
         switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
+            case '"': out += "\\\""; ++i; break;
+            case '\\': out += "\\\\"; ++i; break;
+            case '\b': out += "\\b"; ++i; break;
+            case '\f': out += "\\f"; ++i; break;
+            case '\n': out += "\\n"; ++i; break;
+            case '\r': out += "\\r"; ++i; break;
+            case '\t': out += "\\t"; ++i; break;
             default:
                 if (c < 0x20) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "\\u%04x", c);
                     out += buf;
-                } else {
+                    ++i;
+                } else if (c < 0x80) {
                     out.push_back(static_cast<char>(c));
+                    ++i;
+                } else {
+                    // Validate UTF-8 sequence; replace invalid bytes with U+FFFD for strict JSON.
+                    size_t need = 0;
+                    uint32_t cp = 0;
+                    if ((c & 0xE0) == 0xC0) { need = 2; cp = c & 0x1F; }
+                    else if ((c & 0xF0) == 0xE0) { need = 3; cp = c & 0x0F; }
+                    else if ((c & 0xF8) == 0xF0) { need = 4; cp = c & 0x07; }
+                    bool valid = need > 0 && i + need <= s.size();
+                    if (valid) {
+                        for (size_t k = 1; k < need; ++k) {
+                            unsigned char cc = static_cast<unsigned char>(s[i + k]);
+                            if ((cc & 0xC0) != 0x80) { valid = false; break; }
+                            cp = (cp << 6) | (cc & 0x3F);
+                        }
+                    }
+                    if (valid) {
+                        if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) ||
+                            (need == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+                            (cp >= 0xD800 && cp <= 0xDFFF)) {
+                            valid = false;
+                        }
+                    }
+                    if (valid) {
+                        out.append(s.data() + i, need);
+                        i += need;
+                    } else {
+                        out += "\xEF\xBF\xBD";
+                        ++i;
+                    }
                 }
                 break;
         }
@@ -288,16 +325,22 @@ private:
                             err = "invalid \\u escape";
                             return false;
                         }
+                        if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            err = "unpaired low surrogate";
+                            return false;
+                        }
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (pos_ + 2 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
-                                pos_ += 2;
-                                uint32_t low = 0;
-                                if (!parse_hex4(low) || low < 0xDC00 || low > 0xDFFF) {
-                                    err = "invalid surrogate pair";
-                                    return false;
-                                }
-                                cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                            if (pos_ + 2 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u') {
+                                err = "unpaired high surrogate";
+                                return false;
                             }
+                            pos_ += 2;
+                            uint32_t low = 0;
+                            if (!parse_hex4(low) || low < 0xDC00 || low > 0xDFFF) {
+                                err = "invalid surrogate pair";
+                                return false;
+                            }
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
                         }
                         append_utf8(out, cp);
                         break;
@@ -363,9 +406,11 @@ private:
         }
         std::string tmp(tok);
         char* end = nullptr;
+        errno = 0;
         double dv = std::strtod(tmp.c_str(), &end);
-        if (end == tmp.c_str()) {
-            err = "failed to parse number";
+        // Reject overflow (!isfinite), but allow finite subnormal/underflow values (e.g. 5e-324, 1e-400).
+        if (end == tmp.c_str() || !std::isfinite(dv)) {
+            err = "number out of range or invalid";
             return false;
         }
         out = Value(dv);

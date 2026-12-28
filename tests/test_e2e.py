@@ -58,7 +58,8 @@ int main() {
     rc, d = eval_json(code, ws, cache)
     assert rc == 0 and d["stdout"].strip() == "15", d
 
-    snippet = """#include <algorithm>
+    snippet = """#include <atomic>
+#include <algorithm>
 #include <vector>
 std::vector<int> v{5, 1, 3};
 std::sort(v.begin(), v.end());
@@ -329,6 +330,238 @@ def test_cleanup_and_sigterm(ws, cache, sock):
             proc.wait(timeout=5)
 
 
+def test_hardening_regressions(ws, cache, sock):
+    # 1. patch_lines overlap rejection (insert_after inside delete range & non-adjacent overlapping deletes)
+    (ws / "ov.txt").write_text("l1\nl2\nl3\nl4\nl5\nl6\n")
+    code_ov = r'''
+auto h = cm::read("ov.txt", 1, 6, 1);
+auto anc = [&](int ln) {
+    std::string pfx = std::to_string(ln) + ":";
+    size_t p = h.find(pfx);
+    size_t bar = h.find('|', p);
+    return h.substr(p, bar - p);
+};
+try {
+    cm::patch_lines("ov.txt", {{"delete", anc(2), anc(5), ""}, {"insert_after", anc(2), "", "x"}});
+    return 1;
+} catch (const std::exception&) {}
+try {
+    cm::patch_lines("ov.txt", {{"delete", anc(5), anc(5), ""}, {"insert_after", anc(4), "", ""}, {"delete", anc(3), anc(6), ""}});
+    return 2;
+} catch (const std::exception&) {}
+std::printf("OV=BLOCKED\n");
+'''
+    rc, d = eval_json(code_ov, ws, cache)
+    assert rc == 0 and "OV=BLOCKED" in d["stdout"], d
+    assert (ws / "ov.txt").read_text() == "l1\nl2\nl3\nl4\nl5\nl6\n"
+
+    # 2. write_atomic preserves +x permission on edit
+    script = ws / "run.sh"
+    script.write_text("#!/bin/sh\necho one\n")
+    os.chmod(script, 0o755)
+    rc, d = eval_json('cm::edit("run.sh", "one", "two");', ws, cache)
+    assert rc == 0 and (os.stat(script).st_mode & 0o777) == 0o755, d
+
+    # 3. write(".") rejected (cannot target workspace root / parent temp file)
+    rc, d = eval_json('try { cm::write(".", "x"); return 1; } catch (const std::exception&) { std::printf("DOT=BLOCKED\\n"); }', ws, cache)
+    assert rc == 0 and "DOT=BLOCKED" in d["stdout"], d
+
+    # 4. FIFO read rejected without hanging
+    fifo = ws / "myfifo"
+    if not fifo.exists():
+        os.mkfifo(fifo)
+    rc, d = eval_json('try { cm::read("myfifo"); return 1; } catch (const std::exception&) { std::printf("FIFO=BLOCKED\\n"); }',
+                      ws, cache, extra=["--timeout-ms", "1000"])
+    assert rc == 0 and "FIFO=BLOCKED" in d["stdout"], d
+
+    # 5. Trailing lone \r does not erase the line
+    rc, d = eval_json('auto s = cm::sh("printf \'status: OK\\\\r\'").text(); std::printf("%s\\n", s.c_str());', ws, cache)
+    assert rc == 0 and d["stdout"].strip() == "status: OK", d
+
+    # 6. Background grandchild holding pipes open still respects timeout_ms
+    t0 = time.perf_counter()
+    rc, d = eval_json('auto r = cm::sh("sh -c \'sleep 30 &\'", "", 250); std::printf("to=%d\\n", r.timed_out ? 1 : 0);',
+                      ws, cache, extra=["--timeout-ms", "2000"])
+    dt = time.perf_counter() - t0
+    assert rc == 0 and "to=1" in d["stdout"] and dt < 3.0, (dt, d)
+
+    # 7. Cell timeout cancels in-flight cm::sh immediately (does not hang 30s)
+    t0 = time.perf_counter()
+    rc, d = eval_json('cm::sh("sleep 30", "", 30000);', ws, cache, extra=["--timeout-ms", "250"])
+    dt = time.perf_counter() - t0
+    assert rc != 0 and d["timed_out"] is True and dt < 3.0, (dt, d)
+
+    # 8. cm::parallel actually runs host tool calls concurrently AND handles throwing/void lambdas
+    t0 = time.perf_counter()
+    rc, d = eval_json(r'''
+#include <atomic>
+auto [a, b] = cm::parallel(
+    [] { return cm::sh("sleep 0.25 && echo A").text(); },
+    [] { return cm::sh("sleep 0.25 && echo B").text(); }
+);
+bool caught = false;
+try {
+    cm::parallel(
+        [] { return cm::read("no_such_file_xyz"); },
+        [] { return std::string("ok"); }
+    );
+} catch (const std::exception&) {
+    caught = true;
+}
+std::atomic<int> void_done{0};
+cm::parallel([&] { void_done.fetch_add(1); }, [&] { void_done.fetch_add(2); });
+std::printf("par=%d|%d|%d\n", a[0]=='A', caught, void_done.load());
+''', ws, cache)
+    dt = time.perf_counter() - t0
+    assert rc == 0 and "par=1|1|3" in d["stdout"] and dt < 0.45, (dt, d)
+
+    # 9. has_main_function handles digit separators, raw strings, comments, qualified calls
+    rc, d = eval_json('constexpr int N = 1\'000;\nint main /*c*/ () { std::printf("%d\\n", N); return 0; }', ws, cache)
+    assert rc == 0 and d["stdout"].strip() == "1000", d
+    rc, d = eval_json('const char* s = R"(main())";\nstd::printf("%s\\n", s);', ws, cache)
+    assert rc == 0 and d["stdout"].strip() == "main()", d
+
+    # 10. --wall still emits warnings on repeat run (cache bypassed)
+    wall_code = 'int unused_var_xyz = 1; return 0;'
+    rc1, d1 = eval_json(wall_code, ws, cache, extra=["--wall"])
+    rc2, d2 = eval_json(wall_code, ws, cache, extra=["--wall"])
+    assert rc1 == 0 and rc2 == 0 and d2["cache_hit"] is False and d2.get("diagnostics"), (d1, d2)
+
+    # 11. CLI validation & CLI > env precedence for --hashline
+    r_bad = run_cli(["eval", "--timout-ms", "100", "return 0;"], ws, cache)
+    assert r_bad.returncode == 2
+    r_neg = run_cli(["eval", "--timeout-ms", "-5", "return 0;"], ws, cache)
+    assert r_neg.returncode == 2
+    r_opt = run_cli(["eval", "--opt", "bogus", "return 0;"], ws, cache)
+    assert r_opt.returncode == 2
+    rc, d = eval_json('std::printf("%s\\n", cm::read("h.txt", 1, 1).c_str());',
+                      ws, cache, extra=["--hashline", "default"], env_extra={"FTLC_CM_HASHLINE": "off"})
+    assert rc == 0 and d["stdout"].startswith("1:"), d
+
+    # 12. Strict total output budget (including trailer)
+    rc, d = eval_json('for (int i = 0; i < 400; ++i) std::printf("row-%04d payload line\\n", i);',
+                      ws, cache, extra=["--max-output-bytes", "1024"])
+    assert rc == 0 and len(d["stdout"]) <= 1024, (len(d["stdout"]), d["stdout"])
+
+    # 13. Duplicate daemon serve refuses to steal live socket
+    proc = subprocess.Popen(
+        [BIN, "serve", "--workspace", str(ws), "--cache-dir", str(cache), "--socket", str(sock)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for _ in range(50):
+            if sock.exists():
+                break
+            time.sleep(0.02)
+        dup = run_cli(["serve"], ws, cache, sock=sock)
+        assert dup.returncode != 0, "second serve should refuse to steal live socket"
+        # First daemon must still be alive and responding
+        rs = run_cli(["status"], ws, cache, sock=sock)
+        assert rs.returncode == 0
+        run_cli(["stop"], ws, cache, sock=sock)
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # 14. Defs error maps to file="defs", not cell:1
+    proc2 = subprocess.Popen(
+        [BIN, "serve", "--workspace", str(ws), "--cache-dir", str(cache), "--socket", str(sock)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for _ in range(50):
+            if sock.exists():
+                break
+            time.sleep(0.02)
+        run_cli(["def", "--replace", "int broken_def( { return 1; }"], ws, cache, sock=sock)
+        rc, d = eval_json("return 0;", ws, cache, sock=sock)
+        assert rc != 0 and d["compile_failed"] and d["diagnostics"][0]["file"] == "defs", d
+        run_cli(["reset"], ws, cache, sock=sock)
+        rc, d = eval_json("return 0;", ws, cache, sock=sock)
+        assert rc == 0 and d["ok"], d
+        run_cli(["stop"], ws, cache, sock=sock)
+        proc2.wait(timeout=5)
+    finally:
+        if proc2.poll() is None:
+            proc2.kill()
+            proc2.wait(timeout=5)
+
+    # 15. MCP rejects missing code, ignores empty CRLF, and suppresses notification responses
+    p = subprocess.Popen(
+        [BIN, "mcp", "--workspace", str(ws), "--cache-dir", str(cache)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    reqs = [
+        {"jsonrpc": "2.0", "method": "ping"},  # notification: NO response
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ftlc_eval", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ftlc_eval", "arguments": "bad"}},
+    ]
+    out, _ = p.communicate("\r\n" + "\r\n".join(json.dumps(r) for r in reqs) + "\r\n", timeout=15)
+    lines = [json.loads(x) for x in out.strip().splitlines()]
+    assert len(lines) == 2 and all("error" in x for x in lines), lines
+
+    # 16. Bare glob (*.txt) matches nested files in glob & grep_json
+    rc, d = eval_json(r'''
+auto g = cm::glob("*.txt");
+auto h = cm::grep_json("updated", "", "*.txt");
+std::printf("bare=%zu|%d\n", g.size(), h.find("src/a.txt") != std::string::npos ? 1 : 0);
+''', ws, cache)
+    assert rc == 0 and "bare=" in d["stdout"] and "|1" in d["stdout"], d
+
+    # 17. Complex regex error does NOT crash host daemon/MCP server
+    rc, d = eval_json(r'''
+cm::write("rx.txt", std::string(40, 'a') + "X\n");
+try {
+    auto r = cm::grep_json(R"((a+)\1+b)", "rx.txt");
+    std::printf("rx=done:%zu\n", r.size());
+} catch (const std::exception& e) {
+    std::printf("rx=caught\n");
+}
+''', ws, cache)
+    assert rc == 0 and "rx=" in d["stdout"], d
+
+    # 18. patch_lines same-line insert_before + insert_after preserves order (BEFORE, L2, AFTER)
+    (ws / "ord.txt").write_text("L1\nL2\nL3\n")
+    rc, d = eval_json(r'''
+auto h = cm::read("ord.txt", 1, 3, 1);
+size_t p = h.find("2:");
+std::string a2 = h.substr(p, h.find('|', p) - p);
+cm::patch_lines("ord.txt", {
+    {"insert_before", a2, "", "BEFORE"},
+    {"insert_after", a2, "", "AFTER"},
+});
+''', ws, cache)
+    assert rc == 0 and (ws / "ord.txt").read_text() == "L1\nBEFORE\nL2\nAFTER\nL3\n", (d, (ws / "ord.txt").read_text())
+
+    # 19. artifact_write ext param (.svg) + CM_ARTIFACT_DIR env var + #if 0 ... #else main()
+    rc, d = eval_json(r'''
+auto p = cm::artifact_write("chart", "<svg/>", "svg");
+const char* ad = std::getenv("CM_ARTIFACT_DIR");
+std::printf("ext=%d|env=%d\n", p.ends_with(".svg") ? 1 : 0, (ad && *ad) ? 1 : 0);
+''', ws, cache)
+    assert rc == 0 and d["stdout"].strip() == "ext=1|env=1", d
+
+    rc, d = eval_json('#if 0\nint nope;\n#else\nint main() { std::printf("else_ok\\n"); return 0; }\n#endif\n', ws, cache)
+    assert rc == 0 and d["stdout"].strip() == "else_ok", d
+
+    # 20. Subnormal/underflowing float in raw JSON is accepted & SIGPIPE restored for child pipelines
+    p_sub = subprocess.Popen(
+        [BIN, "mcp", "--workspace", str(ws), "--cache-dir", str(cache)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    sub_req = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"eps":5e-324,"tiny":1e-400}}'
+    out_sub, _ = p_sub.communicate(sub_req + "\n", timeout=10)
+    assert "error" not in json.loads(out_sub), out_sub
+
+    rc, d = eval_json('auto r = cm::sh("yes | head -n 3", "", 2000); std::printf("%d|%d|%zu\\n", r.ok ? 1 : 0, r.timed_out ? 1 : 0, r.stderr_str.size());',
+                      ws, cache)
+    assert rc == 0 and d["stdout"].strip() == "1|0|0", d
+
+    print("  [ok] all 21 hardening & Neon-review regressions verified")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -353,6 +586,7 @@ def main():
         test_daemon_state_and_defs(ws, cache, sock)
         test_mcp_stdio(ws, cache)
         test_cleanup_and_sigterm(ws, cache, sock)
+        test_hardening_regressions(ws, cache, sock)
         print("ALL E2E TESTS PASSED")
 
 

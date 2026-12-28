@@ -13,21 +13,30 @@ inline std::string build_eval_description(const Config& cfg) {
     std::string d =
         "Compile & execute C++23 code via FTLC (zero-dep static binary, content-addressed cache, -O3 default). "
         "Code without main() is wrapped in int main(). "
-        "Preloaded <cm_prelude.hpp> provides: "
-        "cm::read(path, start_line=0, end_line=0, hashed=-1), "
-        "cm::write(path, content), "
-        "cm::edit(path, old, new, replace_all=false), ";
+        "Preloaded <cm_prelude.hpp> provides: ";
+    if (cfg.hashline != HashlineMode::Off) {
+        d += "cm::read(path, start_line=0, end_line=0, hashed=-1), ";
+    } else {
+        d += "cm::read(path, start_line=0, end_line=0), ";
+    }
+    d += "cm::write(path, content), "
+         "cm::edit(path, old, new, replace_all=false), ";
     if (cfg.hashline != HashlineMode::Off) {
         d += "cm::patch_lines(path, {{op, anchor, end, content}}), ";
     }
-    d += "cm::glob(pattern, limit=200), "
-         "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100, hashed=-1), ";
+    d += "cm::glob(pattern, limit=200), ";
+    if (cfg.hashline != HashlineMode::Off) {
+        d += "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100, hashed=-1), ";
+    } else {
+        d += "cm::grep_json(pattern, path=\"\", glob=\"\", limit=100), ";
+    }
     if (cfg.allow_shell) {
         d += "cm::sh(cmd, cwd=\"\", timeout_ms=0), ";
     }
     d += "cm::state_get(k)/state_put(k,v)/state_del(k)/state_keys(), "
-         "cm::artifact_write(tag, content), "
-         "cm::parallel(fn1, fn2, ...), cm::show(val), ftl::sha256_hex(s).";
+         "cm::artifact_write(tag, content, ext=\"log\"), "
+         "cm::parallel(fn1, fn2, ...), cm::show(val), ftl::sha256_hex(s). "
+         "Env CM_ARTIFACT_DIR points to the managed artifact directory for binary outputs (e.g. PNG).";
     return d;
 }
 
@@ -57,7 +66,7 @@ inline json::Value tool_definitions(const Config& cfg) {
         };
         props.set("code", str_p("C++23 snippet or full program with main()."));
         props.set("session", str_p("Session name (default: 'default')."));
-        props.set("opt", str_p("Optimization level: '0' (fastest build), '2', '3' (default), or 's'."));
+        props.set("opt", str_p("Optimization level: '0' (fastest build), '1', '2', '3' (default), 's', or 'z'."));
         props.set("timeout_ms", int_p("Execution timeout in milliseconds."));
         props.set("reset", bool_p("Clear session state and defs before running."));
         props.set("diff_opt", bool_p("Run at -O0 and -O<opt> to detect UB differences."));
@@ -141,11 +150,11 @@ inline json::Value tool_definitions(const Config& cfg) {
     return tools;
 }
 
-inline void write_response(const json::Value& resp) {
+inline bool write_response(const json::Value& resp) {
     std::string wire = json::dump(resp);
     wire.push_back('\n');
-    std::fwrite(wire.data(), 1, wire.size(), stdout);
-    std::fflush(stdout);
+    if (std::fwrite(wire.data(), 1, wire.size(), stdout) != wire.size()) return false;
+    return std::fflush(stdout) == 0;
 }
 
 inline json::Value rpc_result(const json::Value* id, json::Value result) {
@@ -182,24 +191,41 @@ inline json::Value text_content(std::string text, bool is_error, const json::Val
     return res;
 }
 
+inline bool read_mcp_line(std::string& out, size_t max_bytes = 32 * 1024 * 1024) {
+    out.clear();
+    int ch;
+    while ((ch = std::fgetc(stdin)) != EOF) {
+        if (ch == '\n') {
+            if (!out.empty() && out.back() == '\r') out.pop_back();
+            return true;
+        }
+        if (out.size() >= max_bytes) return false;
+        out.push_back(static_cast<char>(ch));
+    }
+    if (!out.empty() && out.back() == '\r') out.pop_back();
+    return !out.empty();
+}
+
 inline int serve_stdio(const Config& cfg) {
     EvalEngine engine(cfg);
     std::string line;
-    while (std::getline(std::cin, line)) {
+    while (read_mcp_line(line)) {
         if (line.empty()) continue;
         json::Value req;
         std::string err;
         if (!json::parse(line, req, err) || !req.is_object()) {
-            write_response(rpc_error(nullptr, -32700, "parse error: " + err));
+            if (!write_response(rpc_error(nullptr, -32700, "parse error: " + err))) break;
             continue;
         }
         const json::Value* id = req.get("id");
         std::string_view method = req.str_or("method");
         const json::Value* params = req.get("params");
 
-        if (method == "notifications/initialized" || method == "notifications/cancelled") {
-            continue;
-        }
+        // JSON-RPC 2.0 notifications omit 'id' and must not receive a response.
+        if (!id) continue;
+
+        auto reply = [&](const json::Value& r) { return write_response(r); };
+
         if (method == "initialize") {
             json::Value caps = json::Value::object();
             caps.set("tools", json::Value::object());
@@ -210,26 +236,35 @@ inline int serve_stdio(const Config& cfg) {
             res.set("protocolVersion", "2024-11-05");
             res.set("capabilities", std::move(caps));
             res.set("serverInfo", std::move(info));
-            write_response(rpc_result(id, std::move(res)));
+            if (!reply(rpc_result(id, std::move(res)))) break;
         } else if (method == "ping") {
-            write_response(rpc_result(id, json::Value::object()));
+            if (!reply(rpc_result(id, json::Value::object()))) break;
         } else if (method == "tools/list") {
             json::Value res = json::Value::object();
             res.set("tools", tool_definitions(cfg));
-            write_response(rpc_result(id, std::move(res)));
+            if (!reply(rpc_result(id, std::move(res)))) break;
         } else if (method == "tools/call") {
             if (!params || !params->is_object()) {
-                write_response(rpc_error(id, -32602, "missing params object"));
+                if (!reply(rpc_error(id, -32602, "missing params object"))) break;
                 continue;
             }
             std::string_view name = params->str_or("name");
             const json::Value* args_ptr = params->get("arguments");
+            if (args_ptr && !args_ptr->is_object()) {
+                if (!reply(rpc_error(id, -32602, "'arguments' must be an object"))) break;
+                continue;
+            }
             json::Value empty = json::Value::object();
-            const json::Value& args = (args_ptr && args_ptr->is_object()) ? *args_ptr : empty;
+            const json::Value& args = args_ptr ? *args_ptr : empty;
 
             if (name == "ftlc_eval") {
+                const json::Value* cv = args.get("code");
+                if (!cv || !cv->is_string()) {
+                    if (!reply(rpc_error(id, -32602, "missing string 'code'"))) break;
+                    continue;
+                }
                 EvalRequest er;
-                er.code = std::string(args.str_or("code"));
+                er.code = cv->s;
                 er.session = std::string(args.str_or("session", "default"));
                 er.opt = std::string(args.str_or("opt"));
                 er.timeout_ms = args.int_or("timeout_ms", 0);
@@ -239,26 +274,33 @@ inline int serve_stdio(const Config& cfg) {
                 er.extra_check = args.bool_or("wall", false);
                 er.ubsan = args.bool_or("ubsan", false);
                 EvalResponse out = engine.eval(er);
+                bool sent = false;
                 if (cfg.mcp_structured) {
                     json::Value s = out.to_json();
-                    write_response(rpc_result(id, text_content(out.format_text(), !out.ok, &s)));
+                    sent = reply(rpc_result(id, text_content(out.format_text(), !out.ok, &s)));
                 } else {
-                    write_response(rpc_result(id, text_content(out.format_text(), !out.ok)));
+                    sent = reply(rpc_result(id, text_content(out.format_text(), !out.ok)));
                 }
+                if (!sent) break;
             } else if (name == "ftlc_def") {
+                const json::Value* cv = args.get("code");
+                if (!cv || !cv->is_string()) {
+                    if (!reply(rpc_error(id, -32602, "missing string 'code'"))) break;
+                    continue;
+                }
                 std::string sess(args.str_or("session", "default"));
-                std::string code(args.str_or("code"));
                 bool append = args.bool_or("append", true);
-                size_t total = engine.set_session_defs(sess, code, append);
-                write_response(rpc_result(id, text_content("defs updated (" + std::to_string(total) + " bytes)", false)));
+                size_t total = engine.set_session_defs(sess, cv->s, append);
+                if (!reply(rpc_result(id, text_content("defs updated (" + std::to_string(total) + " bytes)", false)))) break;
             } else if (name == "ftlc_reset") {
                 std::string sess(args.str_or("session", "default"));
                 engine.reset_session(sess);
-                write_response(rpc_result(id, text_content("reset session '" + sess + "'", false)));
+                if (!reply(rpc_result(id, text_content("reset session '" + sess + "'", false)))) break;
             } else if (name == "ftlc_status") {
                 json::Value st = engine.status();
                 std::string summary = "ftlc=" + std::string(st.str_or("ftlc_version")) +
                                       " workspace=" + std::string(st.str_or("workspace")) +
+                                      " cache=" + std::string(st.str_or("cache_dir")) +
                                       " hashline=" + std::string(st.str_or("hashline")) +
                                       " opt=-O" + std::string(st.str_or("default_opt")) +
                                       " budget=" + std::to_string(st.int_or("max_output_bytes")) + "B\n";
@@ -268,16 +310,18 @@ inline int serve_stdio(const Config& cfg) {
                                    " defs=" + std::to_string(sv.int_or("defs_bytes")) + "B\n";
                     }
                 }
+                bool sent = false;
                 if (cfg.mcp_structured) {
-                    write_response(rpc_result(id, text_content(std::move(summary), false, &st)));
+                    sent = reply(rpc_result(id, text_content(std::move(summary), false, &st)));
                 } else {
-                    write_response(rpc_result(id, text_content(std::move(summary), false)));
+                    sent = reply(rpc_result(id, text_content(std::move(summary), false)));
                 }
+                if (!sent) break;
             } else {
-                write_response(rpc_error(id, -32601, "unknown tool: " + std::string(name)));
+                if (!reply(rpc_error(id, -32601, "unknown tool: " + std::string(name)))) break;
             }
         } else {
-            if (id) write_response(rpc_error(id, -32601, "method not found: " + std::string(method)));
+            if (!reply(rpc_error(id, -32601, "method not found: " + std::string(method)))) break;
         }
     }
     return 0;

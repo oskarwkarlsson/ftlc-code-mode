@@ -6,11 +6,11 @@ Fast C++23 Code Mode runtime powered by FTLC (`ftlc`), dogfooded as a single zer
 
 - `src/json.hpp`: minimal strict RFC 8259 JSON parser and serializer.
 - `src/config.hpp`: CLI/env configuration, workspace canonicalization, `ftlc` discovery, allowlist env scrubbing, `HashlineMode`.
-- `src/fs_util.hpp`: atomic writes, workspace path confinement, FNV-1a line hashing, ANSI/CR collapsing, line-boundary artifact spilling with LRU eviction, globstar matching.
-- `src/proc.hpp`: `poll()`-based subprocess runner with process-group `SIGINT` → `SIGKILL` timeout escalation (no sleep-poll loops).
+- `src/fs_util.hpp`: atomic writes (preserving existing file mode), workspace path confinement, FNV-1a line hashing, ANSI/CR collapsing, line-boundary artifact spilling with oldest-written eviction, DP globstar matching.
+- `src/proc.hpp`: `poll()`-based subprocess runner with pre-`fork()` argv/env/PATH resolution and process-group `SIGINT` → `SIGKILL` timeout escalation (including grandchildren and cancellation).
 - `src/tools.hpp`: workspace-confined host tools (`read`, `write`, `edit`, `patch_lines`, `glob`, `grep`, `sh`, `state_*`, `artifact_write`, `list_tools`) and `SessionState` KV store with delta tracking.
 - `src/prelude.hpp`: embedded `<cm_prelude.hpp>` header compiled into cells, providing NDJSON RPC over `CM_SOCK` plus `cm::parallel(...)` and `cm::show(...)`.
-- `src/runner.hpp`: content-addressed build cache (`ftl::sha256_hex`), cell wrapping, FTLC `--diagnostics-format=json` parsing with cell-relative line mapping and fixits, `--diff-opt`, `poll()`-based `LoopbackServer`, and single total output budget.
+- `src/runner.hpp`: content-addressed build cache (`ftl::sha256_hex`, bypassed for `--wall`), cell wrapping with C++23-aware `main()` detection, FTLC `--diagnostics-format=json` parsing with source-section line mapping and fixits, `--diff-opt`, `poll()`-based cancellable `LoopbackServer`, and strict total output budget.
 - `src/daemon.hpp`: Unix-socket NDJSON daemon (`serve`, `eval`, `def`, `reset`, `status`, `stop`).
 - `src/mcp.hpp`: MCP stdio JSON-RPC 2.0 server (`ftlc_eval`, `ftlc_def`, `ftlc_reset`, `ftlc_status`). Omits redundant `structuredContent` unless `--mcp-structured` is passed.
 - `src/main.cpp`: CLI entry point.

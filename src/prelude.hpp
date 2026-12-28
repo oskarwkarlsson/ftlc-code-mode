@@ -12,10 +12,11 @@ inline constexpr std::string_view kPreludeHeader = R"CPP(#pragma once
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <exception>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -79,25 +80,32 @@ inline void json_esc(std::string& out, std::string_view s) {
 }
 
 inline std::string rpc_raw(std::string_view tool, std::string_view args_json) {
-    static std::mutex mu;
-    static int sock_fd = -1;
-    std::lock_guard<std::mutex> lk(mu);
-    if (sock_fd < 0) {
+    // One lazily-connected socket per thread so cm::parallel() runs host tool calls concurrently.
+    struct ThreadSock {
+        int fd = -1;
+        ~ThreadSock() { reset(); }
+        void reset() {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+    };
+    thread_local ThreadSock sock;
+    if (sock.fd < 0) {
         const char* p = std::getenv("CM_SOCK");
         if (!p || !*p) throw std::runtime_error("CM_SOCK not set (loopback host unavailable)");
-        sock_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (sock_fd < 0) throw std::runtime_error("socket() failed");
+        sock.fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sock.fd < 0) throw std::runtime_error("socket() failed");
         struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         if (std::strlen(p) >= sizeof(addr.sun_path)) {
-            close(sock_fd);
-            sock_fd = -1;
+            sock.reset();
             throw std::runtime_error("CM_SOCK path too long");
         }
         std::strcpy(addr.sun_path, p);
-        if (connect(sock_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-            close(sock_fd);
-            sock_fd = -1;
+        if (connect(sock.fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+            sock.reset();
             throw std::runtime_error("connect(CM_SOCK) failed");
         }
     }
@@ -111,27 +119,29 @@ inline std::string rpc_raw(std::string_view tool, std::string_view args_json) {
 
     size_t off = 0;
     while (off < req.size()) {
-        ssize_t n = send(sock_fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
+        ssize_t n = send(sock.fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
-            close(sock_fd);
-            sock_fd = -1;
+            sock.reset();
             throw std::runtime_error("loopback send failed");
         }
         off += static_cast<size_t>(n);
     }
 
     std::string line;
+    size_t scan_from = 0;
     char buf[8192];
     for (;;) {
-        size_t nl = line.find('\n');
+        size_t nl = line.find('\n', scan_from);
         if (nl != std::string::npos) {
             line.resize(nl);
             return line;
         }
-        ssize_t n = recv(sock_fd, buf, sizeof(buf), 0);
+        scan_from = line.size();
+        ssize_t n = recv(sock.fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
-            close(sock_fd);
-            sock_fd = -1;
+            sock.reset();
             throw std::runtime_error("loopback connection closed");
         }
         line.append(buf, static_cast<size_t>(n));
@@ -160,7 +170,8 @@ inline void append_utf8(std::string& out, unsigned cp) {
     }
 }
 
-inline unsigned hex4(std::string_view s, size_t i) {
+inline bool hex4(std::string_view s, size_t i, unsigned& out) {
+    if (i + 4 > s.size()) return false;
     unsigned v = 0;
     for (int k = 0; k < 4; ++k) {
         char c = s[i + static_cast<size_t>(k)];
@@ -168,8 +179,10 @@ inline unsigned hex4(std::string_view s, size_t i) {
         if (c >= '0' && c <= '9') v |= static_cast<unsigned>(c - '0');
         else if (c >= 'a' && c <= 'f') v |= static_cast<unsigned>(10 + c - 'a');
         else if (c >= 'A' && c <= 'F') v |= static_cast<unsigned>(10 + c - 'A');
+        else return false;
     }
-    return v;
+    out = v;
+    return true;
 }
 
 inline bool parse_str(std::string_view s, size_t& i, std::string& out) {
@@ -191,18 +204,21 @@ inline bool parse_str(std::string_view s, size_t& i, std::string& out) {
                 case 'n': out.push_back('\n'); break;
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
-                case 'u':
-                    if (i + 4 <= s.size()) {
-                        unsigned cp = hex4(s, i);
-                        i += 4;
-                        if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
-                            unsigned lo = hex4(s, i + 2);
-                            i += 6;
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                        }
-                        append_utf8(out, cp);
+                case 'u': {
+                    unsigned cp = 0;
+                    if (!hex4(s, i, cp)) return false;
+                    i += 4;
+                    if (cp >= 0xDC00 && cp <= 0xDFFF) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (i + 6 > s.size() || s[i] != '\\' || s[i + 1] != 'u') return false;
+                        unsigned lo = 0;
+                        if (!hex4(s, i + 2, lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
+                        i += 6;
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
                     }
+                    append_utf8(out, cp);
                     break;
+                }
                 default: out.push_back(e); break;
             }
         } else {
@@ -216,7 +232,6 @@ inline size_t find_key(std::string_view obj, std::string_view key) {
     size_t i = skip_ws(obj, 0);
     if (i >= obj.size() || obj[i] != '{') return std::string_view::npos;
     ++i;
-    int depth = 0;
     while (i < obj.size()) {
         i = skip_ws(obj, i);
         if (i >= obj.size() || obj[i] == '}') break;
@@ -229,7 +244,7 @@ inline size_t find_key(std::string_view obj, std::string_view key) {
         i = skip_ws(obj, i);
         if (i >= obj.size() || obj[i] != ':') break;
         i = skip_ws(obj, i + 1);
-        if (depth == 0 && k == key) return i;
+        if (k == key) return i;
         // Skip value
         if (i < obj.size() && (obj[i] == '{' || obj[i] == '[')) {
             char open_c = obj[i], close_c = open_c == '{' ? '}' : ']';
@@ -332,11 +347,20 @@ inline long long parse_ll(std::string_view s, size_t i) {
         neg = true;
         ++i;
     }
-    long long v = 0;
+    unsigned long long v = 0;
+    constexpr unsigned long long kMaxPos = 9223372036854775807ULL;
+    constexpr unsigned long long kMaxNeg = 9223372036854775808ULL;
+    unsigned long long limit = neg ? kMaxNeg : kMaxPos;
     while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-        v = v * 10 + (s[i++] - '0');
+        unsigned digit = static_cast<unsigned>(s[i++] - '0');
+        if (v > (limit - digit) / 10) return neg ? (-9223372036854775807LL - 1LL) : 9223372036854775807LL;
+        v = v * 10 + digit;
     }
-    return neg ? -v : v;
+    if (neg) {
+        if (v == kMaxNeg) return -9223372036854775807LL - 1LL;
+        return -static_cast<long long>(v);
+    }
+    return static_cast<long long>(v);
 }
 
 }  // namespace detail
@@ -495,11 +519,13 @@ inline std::vector<std::string> state_keys() {
     return detail::data_str_array(detail::require_ok_data(detail::rpc_raw("state_keys", "{}")));
 }
 
-inline std::string artifact_write(std::string_view tag, std::string_view content) {
+inline std::string artifact_write(std::string_view tag, std::string_view content, std::string_view ext = "log") {
     std::string args = "{\"tag\":";
     detail::json_esc(args, tag);
     args += ",\"content\":";
     detail::json_esc(args, content);
+    args += ",\"ext\":";
+    detail::json_esc(args, ext);
     args.push_back('}');
     std::string data = detail::require_ok_data(detail::rpc_raw("artifact_write", args));
     size_t p = detail::find_key(data, "path");
@@ -520,20 +546,55 @@ inline void show(const T& value) {
 }
 
 // Execute multiple zero-arg callables concurrently on native std::threads.
+// Supports both value-returning and void callables, captures and rethrows exceptions safely.
 template <typename... Fns>
 inline auto parallel(Fns&&... fns) {
-    std::tuple<std::invoke_result_t<std::decay_t<Fns>>...> results;
-    std::vector<std::thread> threads;
-    threads.reserve(sizeof...(Fns));
-    auto launch = [&]<size_t... Is>(std::index_sequence<Is...>) {
-        (threads.emplace_back([&results, f = std::forward<Fns>(fns)]() mutable {
-             std::get<Is>(results) = f();
-         }),
-         ...);
+    constexpr size_t N = sizeof...(Fns);
+    auto wrap_slot = []<typename T>() {
+        if constexpr (std::is_void_v<T>) return std::optional<char>{};
+        else return std::optional<T>{};
     };
-    launch(std::make_index_sequence<sizeof...(Fns)>{});
-    for (auto& t : threads) t.join();
-    return results;
+    using Slots = std::tuple<decltype(wrap_slot.template operator()<std::invoke_result_t<std::decay_t<Fns>>>())...>;
+    Slots slots;
+    std::vector<std::exception_ptr> errors(N);
+    std::vector<std::thread> threads;
+    threads.reserve(N);
+    try {
+        auto launch = [&]<size_t... Is>(std::index_sequence<Is...>) {
+            (threads.emplace_back([&slots, &errors, f = std::forward<Fns>(fns)]() mutable {
+                 try {
+                     using R = std::invoke_result_t<decltype(f)>;
+                     if constexpr (std::is_void_v<R>) {
+                         f();
+                         std::get<Is>(slots).emplace(0);
+                     } else {
+                         std::get<Is>(slots).emplace(f());
+                     }
+                 } catch (...) {
+                     errors[Is] = std::current_exception();
+                 }
+             }),
+             ...);
+        };
+        launch(std::make_index_sequence<N>{});
+    } catch (...) {
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+        throw;
+    }
+    for (auto& t : threads) {
+        if (t.joinable()) t.join();
+    }
+    for (const auto& ep : errors) {
+        if (ep) std::rethrow_exception(ep);
+    }
+    if constexpr ((std::is_void_v<std::invoke_result_t<std::decay_t<Fns>>> && ...)) {
+        return;
+    } else {
+        auto unwrap = []<typename Opt>(Opt& o) { return std::move(*o); };
+        return std::apply([&](auto&... s) { return std::make_tuple(unwrap(s)...); }, slots);
+    }
 }
 
 }  // namespace cm
