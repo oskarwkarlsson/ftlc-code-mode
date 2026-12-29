@@ -69,7 +69,7 @@ inline json::Value tool_definitions(const Config& cfg) {
         props.set("reset", bool_p("Clear session state and defs before running."));
         props.set("diff_opt", bool_p("Run at -O0 and -O<opt> to detect UB differences."));
         props.set("cache", bool_p("Use content-addressed build cache (default: true)."));
-        props.set("check", bool_p("Compile and link without execution. Incompatible with reset and diff_opt."));
+        props.set("check", bool_p("Compile and link without execution. Must be a boolean (non-boolean/null rejected). Incompatible with reset and diff_opt."));
         props.set("wall", bool_p("Enable -Wall and -Wperf warnings."));
         props.set("ubsan", bool_p("Enable UBSan. Runtime reports fail evaluation. Run separately from diff_opt."));
 

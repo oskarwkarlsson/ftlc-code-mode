@@ -33,6 +33,7 @@ fail() {
 }
 
 stage=''
+probe_rt=''
 commit_dest=''
 commit_previous=''
 commit_active=false
@@ -76,6 +77,10 @@ cleanup() {
     set +e
     if $commit_active && [[ -n $stage && -d $stage ]]; then
         recover_commit
+    fi
+    if [[ -n $probe_rt && -d $probe_rt ]]; then
+        chmod -R u+w -- "$probe_rt" 2>/dev/null || true
+        rm -rf -- "$probe_rt"
     fi
     if [[ -n $stage && -d $stage ]]; then
         chmod -R u+w -- "$stage" 2>/dev/null || true
@@ -146,10 +151,19 @@ install_skill() {
 
 smoke_test() {
     local host=$1 compiler=$2 result
-    # Never reach a running daemon or reuse a cached executable.
-    result=$(HOME="$stage" "$host" eval --workspace "$stage" --socket "$stage/probe.sock" \
-        --cache-dir "$stage/test-cache" --no-cache --no-shell --ftlc "$compiler" \
+    # Isolate socket and runtime dir in a short private directory so long INSTALL_DIR
+    # paths never hit the Unix sun_path limit or leave src-* dirs in XDG_RUNTIME_DIR.
+    probe_rt=$(mktemp -d "${TMPDIR:-/tmp}/ftlc-probe.XXXXXXXX")
+    if (( ${#probe_rt} > 35 )); then
+        rm -rf -- "$probe_rt"
+        probe_rt=$(mktemp -d /tmp/ftlc-probe.XXXXXXXX)
+    fi
+    result=$(HOME="$probe_rt" XDG_RUNTIME_DIR="$probe_rt" XDG_CACHE_HOME="$probe_rt" \
+        "$host" eval --workspace "$probe_rt" --socket "$probe_rt/p.sock" \
+        --cache-dir "$probe_rt/cache" --no-cache --no-shell --ftlc "$compiler" \
         'std::printf("%d\n", 6 * 7);') || fail 'Test cell failed. Installation unchanged.'
+    rm -rf -- "$probe_rt"
+    probe_rt=''
     [[ $result == 42$'\n'* ]] || fail 'Unexpected test cell result. Installation unchanged.'
 }
 

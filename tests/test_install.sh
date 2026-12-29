@@ -158,9 +158,13 @@ make_bundled_compiler "$scratch/comp-c" "9.0.3" "test-C"
 rb_dest="$scratch/rb-bin"
 rb_home="$scratch/rb-home"
 mkdir -p "$rb_home"
-# Strip the host ftlc's directory from PATH so install.sh manages a bundled compiler in rb_dest.
-comp_dir=$(dirname "$compiler")
-clean_path=$(printf '%s' "$PATH" | awk -v RS=: -v ORS=: -v rm="$comp_dir" '$0 != rm && $0 != ""' | sed 's/:$//')
+# Strip every directory containing an ftlc binary from PATH so install.sh manages a bundled compiler in rb_dest.
+clean_path=''
+IFS=: read -ra path_parts <<< "$PATH"
+for p in "${path_parts[@]}"; do
+    [[ -n $p && ! -x $p/ftlc ]] || continue
+    clean_path="${clean_path:+$clean_path:}$p"
+done
 
 # Install A with bundled compiler A.
 (
@@ -246,7 +250,15 @@ fi
 [[ $(cd "$rb_dest" && sha256sum ftlc-code-mode ftlc-update .ftlc-code-mode.rev ftlc) == "$live_b" ]]
 [[ $(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc checksums) == "$prev_a" ]]
 
-# 4) Actual rollback restores host A and bundled compiler A cleanly.
+# 4) Rollback over an external compiler must be rejected when backup includes a bundled compiler.
+if (
+    HOME="$rb_home" FTLC_BIN="$compiler" "$rb_dest/ftlc-update" --rollback
+); then
+    echo 'Rollback over external compiler unexpectedly succeeded' >&2
+    exit 1
+fi
+
+# 5) Actual rollback restores host A and bundled compiler A cleanly.
 (
     unset FTLC_BIN
     HOME="$rb_home" PATH="$clean_path" "$rb_dest/ftlc-update" --rollback
@@ -258,4 +270,29 @@ rb_res=$("$rb_dest/ftlc-code-mode" eval --workspace "$scratch" --socket "$scratc
     --no-shell --ftlc "$rb_dest/ftlc" 'std::printf("%d\n", 6 * 7);')
 [[ $rb_res == 42* ]]
 [[ -z $(find "$rb_dest" -name '.ftlc-install.*' -print -quit) ]]
+
+# bd-lll.3: Install, update, and rollback succeed with INSTALL_DIR > 80 bytes and leave no src-* dirs.
+long_dest="$scratch/very-long-install-path-segment-one/very-long-install-path-segment-two/very-long-bin-dir"
+(( ${#long_dest} > 90 ))
+long_rt="$scratch/long-xdg-rt"
+long_cache="$scratch/long-xdg-cache"
+long_tmp="$scratch/very-long-tmpdir-segment-for-fallback-check"
+mkdir -p "$long_rt" "$long_cache" "$long_tmp"
+(
+    XDG_RUNTIME_DIR="$long_rt" XDG_CACHE_HOME="$long_cache" TMPDIR="$long_tmp" \
+        INSTALL_DIR="$long_dest" bash "$scratch/src-a/scripts/install.sh" --source "$scratch/src-a" --no-skill
+)
+printf 'long-rev-A\n' > "$long_dest/.ftlc-code-mode.rev"
+(
+    XDG_RUNTIME_DIR="$long_rt" XDG_CACHE_HOME="$long_cache" TMPDIR="$long_tmp" \
+        "$long_dest/ftlc-update" --source "$scratch/src-b" --no-skill
+)
+"$long_dest/ftlc-code-mode" --help | grep -q 'BUILD_B_MARKER'
+(
+    XDG_RUNTIME_DIR="$long_rt" XDG_CACHE_HOME="$long_cache" TMPDIR="$long_tmp" \
+        "$long_dest/ftlc-update" --rollback
+)
+"$long_dest/ftlc-code-mode" --help | grep -q 'BUILD_A_MARKER'
+[[ -z $(find "$long_rt" "$long_cache" "$long_tmp" "$long_dest" -name 'src-*' -print -quit) ]]
+[[ -z $(find "$long_dest" -name '.ftlc-install.*' -print -quit) ]]
 echo 'Installer checks passed.'

@@ -4,8 +4,10 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -326,11 +328,12 @@ def test_mcp_stdio(ws, cache):
     calls = [
         {"jsonrpc": "2.0", "id": i, "method": "tools/call",
          "params": {"name": "ftlc_eval", "arguments": args}}
-        for i, args in enumerate([probe, dict(probe, check="yes"), dict(probe, diff_opt=True)], 1)
+        for i, args in enumerate([probe, dict(probe, check="yes"), dict(probe, check=None), dict(probe, diff_opt=True)], 1)
     ]
-    checked, invalid, conflict = run_mcp(["--mcp-structured"], calls)
+    checked, invalid, null_check, conflict = run_mcp(["--mcp-structured"], calls)
     assert checked["result"]["structuredContent"]["check"]
-    assert invalid["error"]["code"] == -32602 and conflict["result"]["isError"]
+    assert invalid["error"]["code"] == -32602 and null_check["error"]["code"] == -32602
+    assert conflict["result"]["isError"]
     assert not (ws / "unexpected").exists()
     print("  [ok] MCP stdio (no duplicate structuredContent by default, opt-in works)")
 
@@ -711,6 +714,27 @@ def test_diagnostic_retention(ws, cache):
     rc, d = eval_json(f'#include "{header}"\nint x=1;', ws, cache, extra=["--max-output-bytes", "1024"])
     first = d["diagnostics"][0]
     assert rc != 0 and first["file"] == str(header) and first["line"] == 12, d
+
+    # bd-lll.4: At 1024 bytes, a long overload note followed by a typo must retain
+    # both primary messages and the typo's fixit (spilling full notes to the artifact).
+    long_sym = "long_sym_" + "a" * 300
+    note_and_typo = (
+        f"void {long_sym}(int a, int b);\n"
+        f"void {long_sym}(double a, double b);\n"
+        f"void {long_sym}(const char* a, const char* b);\n"
+        "int alpha_value = 7;\n"
+        f"int main() {{ {long_sym}(); return alpha_vlaue; }}\n"
+    )
+    r_nt = run_cli(["check", "--json", "--max-output-bytes", "1024", note_and_typo], ws, cache)
+    d_nt = json.loads(r_nt.stdout)
+    assert r_nt.returncode != 0 and d_nt["compile_failed"], d_nt
+    diags_nt = [item for item in d_nt["diagnostics"] if item["severity"] == "error"]
+    assert len(diags_nt) == 2, d_nt
+    assert any(item.get("fixit") == "alpha_value" for item in diags_nt), d_nt
+    assert d_nt.get("artifacts") and Path(d_nt["artifacts"][0]).exists(), d_nt
+    r_nt_txt = run_cli(["check", "--max-output-bytes", "1024", note_and_typo], ws, cache)
+    assert r_nt_txt.returncode != 0 and len(r_nt_txt.stdout.encode()) <= 1024, len(r_nt_txt.stdout.encode())
+    assert "alpha_value" in r_nt_txt.stdout, r_nt_txt.stdout
     print("  [ok] complete fixits, diagnostic count and header locations")
 
 
@@ -910,6 +934,66 @@ def test_check_and_runtime_reports(ws, cache):
     rc, d = eval_json(f'#include "{header}"\nvolatile int i=3; std::printf("%d",bad(i));',
                       ws, cache, extra=["--ubsan"])
     assert rc and d["ubsan_errors"] and f"{header}:1:" in d["stderr"], d
+
+    # bd-lll.4: Cold and warm checks/evals with default warnings must both report warnings,
+    # while clean programs with program stderr still cache cleanly and preserve program stderr.
+    default_warn = 'int unused_default_warn = 42; std::fprintf(stderr, "prog-warn\\n");'
+    for attempt in (1, 2):
+        rc_c = run_cli(["check", "--json", default_warn], ws, cache)
+        dc = json.loads(rc_c.stdout)
+        assert rc_c.returncode == 0 and dc["ok"] and dc["cache_hit"] is False, (attempt, dc)
+        assert dc.get("diagnostics") and any(item["severity"] == "warning" for item in dc["diagnostics"]), dc
+    for attempt in (1, 2):
+        rc_e, de = eval_json(default_warn, ws, cache)
+        assert rc_e == 0 and de["ok"] and de["cache_hit"] is False, (attempt, de)
+        assert de.get("diagnostics") and "prog-warn" in de["stderr"], de
+
+    clean_prog_err = 'std::fprintf(stderr, "clean-prog-stderr\\n"); std::puts("ok");'
+    for hit in (False, True):
+        rc_p, dp = eval_json(clean_prog_err, ws, cache)
+        assert rc_p == 0 and dp["ok"] and dp["cache_hit"] == hit, dp
+        assert dp["stderr"].strip() == "clean-prog-stderr" and not dp.get("diagnostics"), dp
+
+    # bd-lll.4: An older daemon that does not recognize the distinct "check" wire command
+    # must reject check cleanly without executing code or falling back to standalone eval.
+    old_sock = ws.parent / "old-daemon.sock"
+    if old_sock.exists():
+        old_sock.unlink()
+    received = []
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(old_sock))
+    srv.listen(4)
+    srv.settimeout(5.0)
+
+    def serve_one():
+        conn, _ = srv.accept()
+        with conn:
+            data = b""
+            while b"\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            req = json.loads(data.decode())
+            received.append(req)
+            cmd = req.get("cmd", "")
+            resp = {"ok": False, "error": f"unknown daemon cmd: {cmd}"}
+            conn.sendall((json.dumps(resp) + "\n").encode())
+
+    th = threading.Thread(target=serve_one, daemon=True)
+    th.start()
+    try:
+        r_old = run_cli(["check", "--json", 'cm::write("old-daemon-ran", "nope");'],
+                        ws, cache, sock=old_sock)
+        th.join(timeout=5.0)
+    finally:
+        srv.close()
+        if old_sock.exists():
+            old_sock.unlink()
+    assert r_old.returncode != 0, r_old
+    assert received and received[0].get("cmd") == "check", received
+    assert "unknown daemon cmd: check" in r_old.stdout, r_old.stdout
+    assert not (ws / "old-daemon-ran").exists()
     print("  [ok] compile-only checks, linked notes, performance warnings and UBSan locations")
 
 

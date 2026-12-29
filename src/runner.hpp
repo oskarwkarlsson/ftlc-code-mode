@@ -823,6 +823,11 @@ public:
                 return resp;
             }
             if (use_cache && compiler_identity() != compiler_id_) use_cache = false;
+            // Do not cache builds that emitted compiler diagnostics or compiler stderr,
+            // so repeat check/eval calls always preserve warnings and compiler messages.
+            if (use_cache && (!resp.diagnostics.empty() || !resp.stderr_text.empty() || cr.dropped_err > 0)) {
+                use_cache = false;
+            }
             if (use_cache) {
                 if (rename(tmp_bin.c_str(), bin_path.c_str()) != 0) {
                     use_cache = false;
@@ -1638,8 +1643,8 @@ private:
                 return d.severity == "error" || d.severity == "fatal";
             });
 
-            // Preserve complete fixits. Only shorten a single oversized message,
-            // retaining its source location and referring to the original report.
+            // Prefer retaining primary messages and fixits across diagnostics before
+            // keeping bulky notes/help. Only truncate a single oversized message if needed.
             auto omission_note = [&](size_t n) {
                 Diagnostic note;
                 note.severity = "note";
@@ -1653,35 +1658,117 @@ private:
                 }
                 return note;
             };
-            const auto reserved_note = omission_note(ds.size() - 1);
+            const auto reserved_note = omission_note(ds.size());
             size_t reserve = reserved_note.message.empty() ? 0 : reserved_note.render().size();
             size_t room = diag_budget > reserve ? diag_budget - reserve : 0;
-            size_t keep = 0;
-            diag_bytes = 0;
-            while (keep < ds.size() && keep < 25) {
-                size_t len = ds[keep].render().size();
-                if (diag_bytes + len > room) break;
-                diag_bytes += len;
-                ++keep;
+            size_t limit = std::min<size_t>(ds.size(), 25);
+
+            size_t full_keep = 0;
+            size_t full_bytes = 0;
+            while (full_keep < limit) {
+                size_t len = ds[full_keep].render().size();
+                if (full_bytes + len > room) break;
+                full_bytes += len;
+                ++full_keep;
             }
+
             size_t count = ds.size();
+            size_t keep = full_keep;
+            diag_bytes = full_bytes;
+
+            if (full_keep < limit) {
+                struct SavedDetails {
+                    std::string help;
+                    std::vector<json::Value> notes;
+                };
+                std::vector<SavedDetails> saved(limit);
+                for (size_t i = 0; i < limit; ++i) {
+                    saved[i].help = std::move(ds[i].help);
+                    saved[i].notes = std::move(ds[i].notes);
+                    ds[i].help.clear();
+                    ds[i].notes.clear();
+                }
+                size_t stripped_keep = 0;
+                size_t stripped_bytes = 0;
+                while (stripped_keep < limit) {
+                    size_t len = ds[stripped_keep].render().size();
+                    if (stripped_bytes + len > room) break;
+                    stripped_bytes += len;
+                    ++stripped_keep;
+                }
+                if (stripped_keep > 0) {
+                    keep = stripped_keep;
+                    diag_bytes = stripped_bytes;
+                    for (size_t i = 0; i < keep; ++i) {
+                        if (!saved[i].help.empty()) {
+                            size_t before_sz = ds[i].render().size();
+                            ds[i].help = std::move(saved[i].help);
+                            size_t after_sz = ds[i].render().size();
+                            if (diag_bytes + (after_sz - before_sz) <= room) {
+                                diag_bytes += (after_sz - before_sz);
+                            } else {
+                                ds[i].help.clear();
+                            }
+                        }
+                        for (auto& n : saved[i].notes) {
+                            size_t before_sz = ds[i].render().size();
+                            ds[i].notes.push_back(std::move(n));
+                            size_t after_sz = ds[i].render().size();
+                            if (diag_bytes + (after_sz - before_sz) <= room) {
+                                diag_bytes += (after_sz - before_sz);
+                            } else {
+                                ds[i].notes.pop_back();
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    keep = 0;
+                }
+            }
+
             if (!keep) {
                 auto& first = ds.front();
-                first.label.clear();
-                first.fixit.clear();
-                first.fix_applies = false;
                 first.notes.clear();
-                first.fixes.clear();
-                first.flag.clear();
                 first.help.clear();
-                auto msg = std::move(first.message);
-                first.message = "[truncated]";
-                size_t overhead = first.render().size();
-                size_t omitted = 0;
-                if (room > overhead)
-                    first.message = fs::truncate_head_tail(msg, room - overhead, omitted) + first.message;
+                size_t target_room = room;
+                if (ds.size() > 1) {
+                    size_t next_len = ds[1].render().size();
+                    if (next_len < room / 2) target_room = room - next_len;
+                }
+                auto try_truncate = [&](Diagnostic& d, size_t budget_here) -> bool {
+                    std::string orig_msg = d.message;
+                    d.message = "[truncated]";
+                    size_t overhead = d.render().size();
+                    if (overhead > budget_here) {
+                        d.message = std::move(orig_msg);
+                        return false;
+                    }
+                    size_t omitted = 0;
+                    d.message = fs::truncate_head_tail(orig_msg, budget_here - overhead, omitted) + "[truncated]";
+                    return true;
+                };
+                if (!try_truncate(first, target_room)) {
+                    first.label.clear();
+                    first.fixit.clear();
+                    first.fix_applies = false;
+                    first.fixes.clear();
+                    first.flag.clear();
+                    auto msg = std::move(first.message);
+                    first.message = "[truncated]";
+                    size_t overhead = first.render().size();
+                    size_t omitted = 0;
+                    if (target_room > overhead)
+                        first.message = fs::truncate_head_tail(msg, target_room - overhead, omitted) + first.message;
+                }
                 diag_bytes = first.render().size();
                 keep = 1;
+                while (keep < limit) {
+                    size_t len = ds[keep].render().size();
+                    if (diag_bytes + len > room) break;
+                    diag_bytes += len;
+                    ++keep;
+                }
             }
             ds.resize(keep);
             auto note = omission_note(count - keep);
