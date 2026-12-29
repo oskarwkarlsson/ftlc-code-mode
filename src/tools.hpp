@@ -383,6 +383,7 @@ private:
             int64_t start = 0;
             int64_t end = 0;
             std::string text;
+            size_t orig_idx = 0;
         };
         std::vector<ParsedOp> ops;
         ops.reserve(ops_v->arr.size());
@@ -428,6 +429,7 @@ private:
             } else {
                 return err_obj("unknown patch_lines op: " + p.kind);
             }
+            p.orig_idx = ops.size();
             ops.push_back(std::move(p));
         }
 
@@ -452,14 +454,16 @@ private:
         }
 
         // Apply bottom-up so earlier line indices remain valid.
-        // Stable sort preserves caller order; for identical anchor line, run insert_after before insert_before.
+        // For identical anchor lines: run insert_after before insert_before, and apply
+        // multiple same-kind inserts in reverse caller order so repeated inserts at the
+        // same index preserve caller order in the final file.
         std::stable_sort(ops.begin(), ops.end(), [](const ParsedOp& a, const ParsedOp& b) {
             if (a.start != b.start) return a.start > b.start;
             if (a.end != b.end) return a.end > b.end;
             bool a_after = (a.kind == "insert_after");
             bool b_after = (b.kind == "insert_after");
             if (a_after != b_after) return a_after;
-            return false;
+            return a.orig_idx > b.orig_idx;
         });
 
         auto split_insert = [](const std::string& text) {
@@ -533,7 +537,8 @@ private:
         int64_t limit = std::max<int64_t>(1, args.int_or("limit", 200));
         std::vector<std::string> files;
         fs::WalkStatus walk;
-        fs::walk_files(cfg_.workspace, files, walk);
+        fs::walk_files(cfg_.workspace, files, walk, cancel);
+        if (cancel && cancel->load(std::memory_order_relaxed)) return err_obj("cancelled");
         json::Value out = json::Value::array();
         for (const auto& abs : files) {
             if (cancel && cancel->load(std::memory_order_relaxed)) return err_obj("cancelled");
@@ -577,11 +582,12 @@ private:
             if (stat(abs.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
                 files.push_back(std::move(abs));
             } else {
-                fs::walk_files(abs, files, walk);
+                fs::walk_files(abs, files, walk, cancel);
             }
         } else {
-            fs::walk_files(cfg_.workspace, files, walk);
+            fs::walk_files(cfg_.workspace, files, walk, cancel);
         }
+        if (cancel && cancel->load(std::memory_order_relaxed)) return err_obj("cancelled");
 
         json::Value matches = json::Value::array();
         for (const auto& abs : files) {

@@ -47,10 +47,20 @@ inline bool parse_hashline_mode(std::string_view s, HashlineMode& out) {
     return false;
 }
 
+inline std::string absolutize_path(const std::string& path) {
+    if (path.empty() || path.front() == '/') return path;
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) return path;
+    std::string out(cwd);
+    if (!out.empty() && out.back() != '/') out.push_back('/');
+    out += path;
+    return out;
+}
+
 inline std::string canonicalize_dir(const std::string& path) {
     char buf[PATH_MAX];
     if (realpath(path.c_str(), buf)) return std::string(buf);
-    std::string out = path;
+    std::string out = absolutize_path(path);
     while (out.size() > 1 && out.back() == '/') out.pop_back();
     return out;
 }
@@ -70,6 +80,7 @@ inline std::string default_runtime_dir(const std::string& workspace) {
         if (home.empty()) return tmp_fallback;
         base = home + "/.cache";
     }
+    base = absolutize_path(base);
     std::string cand = base + "/ftlc-code-mode/" + id;
     // Keep room for "/lb-<pid>-<seq>.sock" (~24 chars) inside Linux's 107-byte AF_UNIX sun_path limit.
     if (cand.size() > 80) return tmp_fallback;
@@ -83,7 +94,7 @@ inline std::string default_cache_dir() {
         if (!home.empty()) base = home + "/.cache";
         else return "/tmp/ftlc-code-mode-" + std::to_string(getuid()) + "/builds";
     }
-    return base + "/ftlc-code-mode/builds";
+    return absolutize_path(base) + "/ftlc-code-mode/builds";
 }
 
 inline bool is_exec_file(const std::string& path) {
@@ -92,11 +103,14 @@ inline bool is_exec_file(const std::string& path) {
 }
 
 inline std::string find_ftlc(const std::string& explicit_path) {
-    if (!explicit_path.empty()) return explicit_path;
-    if (const char* ev = std::getenv("FTLC_BIN"); ev && *ev) return std::string(ev);
+    if (!explicit_path.empty()) return explicit_path.contains('/') ? absolutize_path(explicit_path) : explicit_path;
+    if (const char* ev = std::getenv("FTLC_BIN"); ev && *ev) {
+        std::string s(ev);
+        return s.contains('/') ? absolutize_path(s) : s;
+    }
     std::string home = env_or("HOME");
     if (!home.empty()) {
-        std::string local = home + "/.local/bin/ftlc";
+        std::string local = absolutize_path(home) + "/.local/bin/ftlc";
         if (is_exec_file(local)) return local;
     }
     std::string path_env = env_or("PATH");
@@ -106,7 +120,7 @@ inline std::string find_ftlc(const std::string& explicit_path) {
         std::string_view dir =
             (sep == std::string::npos) ? std::string_view(path_env).substr(start) : std::string_view(path_env).substr(start, sep - start);
         if (!dir.empty()) {
-            std::string cand = std::string(dir) + "/ftlc";
+            std::string cand = absolutize_path(std::string(dir)) + "/ftlc";
             if (is_exec_file(cand)) return cand;
         }
         if (sep == std::string::npos) break;
@@ -180,11 +194,13 @@ struct Config {
     void finalize() {
         workspace = canonicalize_dir(workspace);
         ftlc_bin = find_ftlc(ftlc_bin);
-        if (runtime_dir.empty()) runtime_dir = default_runtime_dir(workspace);
-        if (cache_dir.empty()) cache_dir = default_cache_dir();
+        runtime_dir = runtime_dir.empty() ? default_runtime_dir(workspace) : absolutize_path(runtime_dir);
+        cache_dir = cache_dir.empty() ? default_cache_dir() : absolutize_path(cache_dir);
         if (socket_path.empty()) {
-            if (const char* ev = std::getenv("FTLC_CM_SOCKET"); ev && *ev) socket_path = ev;
+            if (const char* ev = std::getenv("FTLC_CM_SOCKET"); ev && *ev) socket_path = absolutize_path(ev);
             else socket_path = runtime_dir + "/daemon.sock";
+        } else {
+            socket_path = absolutize_path(socket_path);
         }
         if (!hashline_from_cli) {
             if (const char* ev = std::getenv("FTLC_CM_HASHLINE"); ev && *ev) {

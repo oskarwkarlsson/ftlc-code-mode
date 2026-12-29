@@ -190,8 +190,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (json_out) std::puts(cm::json::dump(resp).c_str());
-        else std::puts("stopped");
-        return 0;
+        else if (resp.bool_or("ok")) std::puts("stopped");
+        else std::fprintf(stderr, "ftlc-code-mode: %s\n", std::string(resp.str_or("error", "stop failed")).c_str());
+        return resp.bool_or("ok") ? 0 : 1;
     }
     if (sub == "status") {
         cm::json::Value req = cm::json::Value::object();
@@ -201,7 +202,8 @@ int main(int argc, char** argv) {
         if (cm::daemon::send_request(cfg.socket_path, req, resp, err)) {
             if (json_out) std::puts(cm::json::dump(resp).c_str());
             else if (const auto* st = resp.get("status")) std::puts(cm::json::dump(*st).c_str());
-            return 0;
+            else std::puts(cm::json::dump(resp).c_str());
+            return resp.bool_or("ok", true) ? 0 : 1;
         }
         cm::EvalEngine engine(cfg);
         std::puts(cm::json::dump(engine.status()).c_str());
@@ -217,8 +219,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ftlc-code-mode: daemon not running (%s)\n", err.c_str());
             return 1;
         }
-        std::puts(json_out ? cm::json::dump(resp).c_str() : "reset ok");
-        return 0;
+        if (json_out) std::puts(cm::json::dump(resp).c_str());
+        else if (resp.bool_or("ok")) std::puts("reset ok");
+        else std::fprintf(stderr, "ftlc-code-mode: %s\n", std::string(resp.str_or("error", "reset failed")).c_str());
+        return resp.bool_or("ok") ? 0 : 1;
     }
     if (sub == "def") {
         std::string code;
@@ -251,15 +255,19 @@ int main(int argc, char** argv) {
     if (sub == "eval" || sub == "check") {
         std::string code;
         std::string err;
+        std::vector<std::string> cell_args;
         if (!code_file.empty()) {
             if (!cm::fs::read_file(code_file, code, err)) {
                 std::fprintf(stderr, "ftlc-code-mode: %s\n", err.c_str());
                 return 1;
             }
+            cell_args = pos_args;
         } else if (!pos_args.empty() && pos_args[0] == "-") {
             code = read_stdin_all();
+            for (size_t k = 1; k < pos_args.size(); ++k) cell_args.push_back(pos_args[k]);
         } else if (!pos_args.empty()) {
             code = pos_args[0];
+            for (size_t k = 1; k < pos_args.size(); ++k) cell_args.push_back(pos_args[k]);
         } else {
             code = read_stdin_all();
         }
@@ -276,12 +284,19 @@ int main(int argc, char** argv) {
         req.set("cache", cfg.cache_enabled);
         req.set("wall", wall);
         req.set("ubsan", ubsan);
+        if (!cell_args.empty()) {
+            cm::json::Value av = cm::json::Value::array();
+            for (const auto& a : cell_args) av.push(a);
+            req.set("args", std::move(av));
+        }
 
         cm::json::Value resp_j;
         cm::EvalResponse res;
         int connect_errno = 0;
         int64_t t_sec = std::clamp<int64_t>(cfg.timeout_ms / 1000, 1, 86400);
-        int recv_timeout_sec = static_cast<int>(diff_opt ? (2 * t_sec + 90) : (t_sec + 90));
+        int64_t wait_sec = diff_opt ? (2 * t_sec + 120) : (t_sec + std::max<int64_t>(t_sec, 60) + 60);
+        if (!timeout_from_cli) wait_sec = std::max<int64_t>(wait_sec, 600);
+        int recv_timeout_sec = static_cast<int>(std::min<int64_t>(wait_sec, 86400));
         if (cm::daemon::send_request(cfg.socket_path, req, resp_j, err, &connect_errno, recv_timeout_sec)) {
             res = cm::EvalResponse::from_json(resp_j);
         } else if (connect_errno == ENOENT || connect_errno == ECONNREFUSED) {
@@ -298,6 +313,7 @@ int main(int argc, char** argv) {
             er.cache = cfg.cache_enabled;
             er.extra_check = wall;
             er.ubsan = ubsan;
+            er.args = std::move(cell_args);
             res = engine.eval(er);
         } else {
             std::fprintf(stderr, "ftlc-code-mode: daemon request failed (%s); refusing unsafe standalone re-run\n",

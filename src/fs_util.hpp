@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -37,7 +38,8 @@ inline bool mkdir_p(const std::string& path, mode_t mode = 0700) {
         if (!part.empty()) {
             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
             cur.append(part);
-            if (mkdir(cur.c_str(), mode) != 0 && errno != EEXIST) {
+            if (mkdir(cur.c_str(), mode) != 0) {
+                if (errno != EEXIST) return false;
                 struct stat st {};
                 if (stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
             }
@@ -45,6 +47,15 @@ inline bool mkdir_p(const std::string& path, mode_t mode = 0700) {
         if (slash == std::string::npos) break;
         i = slash + 1;
     }
+    return true;
+}
+
+// Create a private (0700) directory and verify it is a non-symlink directory owned by the current uid.
+inline bool mkdir_p_private(const std::string& path) {
+    if (!mkdir_p(path, 0700)) return false;
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return false;
+    if ((st.st_mode & 0077) != 0) (void)chmod(path.c_str(), 0700);
     return true;
 }
 
@@ -129,7 +140,10 @@ inline bool write_atomic(const std::string& path,
         err = "cannot create directory '" + dir + "': " + std::strerror(errno);
         return false;
     }
-    std::string tmpl = path + ".tmp.XXXXXX";
+    size_t slash = path.rfind('/');
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    // Prefix with '.' so concurrent evict_artifacts() skips in-flight temp files.
+    std::string tmpl = (dir == "/" ? "/" : dir + "/") + "." + base + ".tmp.XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     int fd = mkostemp(buf.data(), O_CLOEXEC);
@@ -307,6 +321,7 @@ inline std::string clean_terminal_output(std::string_view raw) {
     std::string out;
     out.reserve(raw.size());
     size_t line_start = 0;
+    bool pending_cr = false;
     for (size_t i = 0; i < raw.size();) {
         unsigned char c = static_cast<unsigned char>(raw[i]);
         if (c == 0x1B && i + 1 < raw.size()) {
@@ -337,20 +352,28 @@ inline std::string clean_terminal_output(std::string_view raw) {
         }
         if (c == '\r') {
             if (i + 1 < raw.size() && raw[i + 1] == '\n') {
+                pending_cr = false;
                 out.push_back('\n');
                 line_start = out.size();
                 i += 2;
                 continue;
             }
-            if (i + 1 < raw.size()) {
-                // Carriage-return overwrite on the same line: drop back to line_start.
-                out.resize(line_start);
-            }
+            pending_cr = true;
             ++i;
             continue;
         }
+        if (c == '\n') {
+            pending_cr = false;
+            out.push_back('\n');
+            line_start = out.size();
+            ++i;
+            continue;
+        }
+        if (pending_cr) {
+            out.resize(line_start);
+            pending_cr = false;
+        }
         out.push_back(static_cast<char>(c));
-        if (c == '\n') line_start = out.size();
         ++i;
     }
     return out;
@@ -560,7 +583,9 @@ struct WalkStatus {
     }
 };
 
-inline void walk_files(const std::string& cur, std::vector<std::string>& out, WalkStatus& status) {
+inline void walk_files(const std::string& cur, std::vector<std::string>& out, WalkStatus& status,
+                       std::atomic<bool>* cancel = nullptr) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) return;
     DIR* d = opendir(cur.c_str());
     if (!d) {
         status.skip(cur);
@@ -568,7 +593,12 @@ inline void walk_files(const std::string& cur, std::vector<std::string>& out, Wa
     }
     std::vector<std::string> dirs;
     std::vector<std::string> files;
+    size_t seen = 0;
     for (;;) {
+        if ((++seen & 63) == 0 && cancel && cancel->load(std::memory_order_relaxed)) {
+            closedir(d);
+            return;
+        }
         errno = 0;
         struct dirent* e = readdir(d);
         if (!e) {
@@ -590,6 +620,7 @@ inline void walk_files(const std::string& cur, std::vector<std::string>& out, Wa
         }
     }
     closedir(d);
+    if (cancel && cancel->load(std::memory_order_relaxed)) return;
     std::sort(files.begin(), files.end());
     for (auto& f : files) {
         if (out.size() >= 20000) {
@@ -600,8 +631,8 @@ inline void walk_files(const std::string& cur, std::vector<std::string>& out, Wa
     }
     std::sort(dirs.begin(), dirs.end());
     for (const auto& sub : dirs) {
-        walk_files(sub, out, status);
-        if (status.limited) return;
+        walk_files(sub, out, status, cancel);
+        if (status.limited || (cancel && cancel->load(std::memory_order_relaxed))) return;
     }
 }
 

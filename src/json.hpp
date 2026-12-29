@@ -65,12 +65,21 @@ struct Value {
             kind = Kind::Object;
             obj.clear();
         }
-        for (auto& m : obj) {
-            if (m.first == key) {
-                m.second = std::move(val);
-                return m.second;
+        size_t found = obj.size();
+        for (size_t idx = 0; idx < obj.size();) {
+            if (obj[idx].first == key) {
+                if (found == obj.size()) {
+                    found = idx;
+                    obj[idx].second = std::move(val);
+                    ++idx;
+                } else {
+                    obj.erase(obj.begin() + static_cast<ptrdiff_t>(idx));
+                }
+            } else {
+                ++idx;
             }
         }
+        if (found < obj.size()) return obj[found].second;
         obj.emplace_back(std::string(key), std::move(val));
         return obj.back().second;
     }
@@ -108,7 +117,7 @@ struct Value {
         if (!v) return std::nullopt;
         if (v->kind == Kind::Int) return v->i;
         if (v->kind == Kind::Float) {
-            if (!std::isfinite(v->f)) return std::nullopt;
+            if (!std::isfinite(v->f) || std::trunc(v->f) != v->f) return std::nullopt;
             // Exact safe bounds for double -> int64_t conversion.
             if (v->f < -9223372036854775808.0 || v->f >= 9223372036854775808.0) return std::nullopt;
             return static_cast<int64_t>(v->f);

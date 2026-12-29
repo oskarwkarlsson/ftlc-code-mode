@@ -22,10 +22,12 @@
 namespace cm::daemon {
 
 inline volatile sig_atomic_t g_stop_signal = 0;
+inline std::atomic<bool> g_stop_flag{false};
 inline int g_sig_pipe[2] = {-1, -1};
 
 inline void handle_stop_signal(int sig) {
     g_stop_signal = sig;
+    g_stop_flag.store(true, std::memory_order_relaxed);
     if (g_sig_pipe[1] >= 0) {
         char b = 1;
         (void)!write(g_sig_pipe[1], &b, 1);
@@ -74,7 +76,8 @@ inline bool write_all(int fd, std::string_view data) {
     return true;
 }
 
-inline bool read_line(int fd, std::string& out, size_t max_bytes = 32 * 1024 * 1024) {
+inline bool read_line(int fd, std::string& out, size_t max_bytes = 32 * 1024 * 1024, int* out_errno = nullptr) {
+    if (out_errno) *out_errno = 0;
     out.clear();
     char buf[8192];
     for (;;) {
@@ -85,6 +88,7 @@ inline bool read_line(int fd, std::string& out, size_t max_bytes = 32 * 1024 * 1
                 if (g_stop_signal) return false;
                 continue;
             }
+            if (out_errno) *out_errno = errno;
             return false;
         }
         if (n == 0) return !out.empty();
@@ -150,10 +154,12 @@ inline bool send_request(const std::string& sock_path,
         return false;
     }
     std::string line;
-    bool ok = read_line(fd, line);
+    int read_errno = 0;
+    bool ok = read_line(fd, line, 32 * 1024 * 1024, &read_errno);
     close(fd);
     if (!ok) {
-        err = "daemon closed connection";
+        err = (read_errno == EAGAIN || read_errno == EWOULDBLOCK) ? "daemon response timed out"
+                                                                  : "daemon closed connection";
         return false;
     }
     if (!json::parse(line, resp, err)) {
@@ -183,6 +189,7 @@ inline int serve(const Config& cfg) {
     }
 
     g_stop_signal = 0;
+    g_stop_flag.store(false, std::memory_order_relaxed);
     install_signal_handlers();
     EvalEngine engine(cfg);
     unlink(cfg.socket_path.c_str());
@@ -304,7 +311,7 @@ inline int serve(const Config& cfg) {
                             if (a.is_string()) er.args.push_back(a.s);
                         }
                     }
-                    EvalResponse res = engine.eval(er);
+                    EvalResponse res = engine.eval(er, &g_stop_flag);
                     resp = res.to_json();
                 }
             } else if (cmd == "def") {

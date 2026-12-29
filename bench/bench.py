@@ -2,6 +2,7 @@
 """Quick latency & compute benchmark for ftlc-code-mode vs python3."""
 
 import json
+import socket
 import subprocess
 import tempfile
 import time
@@ -23,7 +24,13 @@ def wait_for_daemon(proc, sock, timeout_s=5.0):
             err = proc.stderr.read() if proc.stderr else ""
             raise RuntimeError(f"daemon exited early ({proc.returncode}): {err.strip()}")
         if sock.exists():
-            return
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.2)
+                    s.connect(str(sock))
+                return
+            except OSError:
+                pass
         time.sleep(0.01)
     raise RuntimeError(f"daemon socket did not appear within {timeout_s}s")
 
@@ -59,6 +66,7 @@ def main():
             _, d3 = eval_daemon('std::printf("ok\\n"); // b', opt="3", cache_on=False)
             _, _ = eval_daemon('std::printf("ok\\n");', opt="3", cache_on=True)
             hits = [eval_daemon('std::printf("ok\\n");', opt="3", cache_on=True) for _ in range(10)]
+            assert all(x[1]["cache_hit"] for x in hits), hits
             print(f"Tiny cell cold -O0: compile={d0['compile_ms']}ms run={d0['run_ms']}ms total={d0['total_ms']}ms")
             print(f"Tiny cell cold -O3: compile={d3['compile_ms']}ms run={d3['run_ms']}ms total={d3['total_ms']}ms")
             print(f"Tiny cell cached hit (median of 10): server={median([x[1]['total_ms'] for x in hits])}ms wall={median([x[0] for x in hits]):.1f}ms")

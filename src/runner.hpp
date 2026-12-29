@@ -352,8 +352,12 @@ public:
             return false;
         }
         std::strcpy(addr.sun_path, sock_path_.c_str());
-        if (bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-            err = std::string("bind loopback failed: ") + std::strerror(errno);
+        mode_t old_umask = umask(0077);
+        int bind_rc = bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+        int bind_err = errno;
+        umask(old_umask);
+        if (bind_rc != 0) {
+            err = std::string("bind loopback failed: ") + std::strerror(bind_err);
             close(listen_fd_);
             listen_fd_ = -1;
             close_wake();
@@ -503,7 +507,7 @@ private:
     }
 
     void handle_client(int cfd) {
-        static constexpr size_t kMaxRpcLineBytes = 16 * 1024 * 1024;
+        static constexpr size_t kMaxRpcLineBytes = 68 * 1024 * 1024;
         std::string buf;
         size_t scan_from = 0;
         char chunk[8192];
@@ -557,7 +561,15 @@ private:
                 ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
                 if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
                 if (n <= 0) break;
-                if (buf.size() + static_cast<size_t>(n) > kMaxRpcLineBytes) break;
+                if (buf.size() + static_cast<size_t>(n) > kMaxRpcLineBytes) {
+                    json::Value resp = json::Value::object();
+                    resp.set("ok", false);
+                    resp.set("error", "RPC request exceeds max size (" + std::to_string(kMaxRpcLineBytes) + " bytes)");
+                    std::string wire = json::dump(resp);
+                    wire.push_back('\n');
+                    (void)send_all_cancellable(cfd, wire);
+                    break;
+                }
                 buf.append(chunk, static_cast<size_t>(n));
             }
         }
@@ -568,8 +580,8 @@ private:
 class EvalEngine {
 public:
     explicit EvalEngine(Config cfg) : cfg_(std::move(cfg)), tools_(cfg_) {
-        fs::mkdir_p(cfg_.runtime_dir);
-        fs::mkdir_p(cfg_.cache_dir);
+        fs::mkdir_p_private(cfg_.runtime_dir);
+        fs::mkdir_p_private(cfg_.cache_dir);
         prelude_hash_ = ftl::sha256_hex(kPreludeHeader);
         // Quoted includes search the source directory first. Isolate both
         // files so an older daemon can keep using its own prelude.
@@ -638,14 +650,16 @@ public:
         return tools_.call(tool_name, args, &st);
     }
 
-    EvalResponse eval(const EvalRequest& req) {
+    EvalResponse eval(const EvalRequest& req, std::atomic<bool>* cancel = nullptr) {
         auto total_t0 = std::chrono::steady_clock::now();
         EvalResponse resp;
         tools_.artifacts() = {};
         resp.text_limit = req.max_output_bytes >= 256 ? req.max_output_bytes : cfg_.max_output_bytes;
         resp.session = req.session.empty() ? "default" : req.session;
         resp.opt = normalize_opt(req.opt.empty() ? cfg_.default_opt : req.opt);
-        int64_t timeout_ms = req.timeout_ms > 0 ? req.timeout_ms : cfg_.timeout_ms;
+        constexpr int64_t kMaxTimeoutMs = 86'400'000;
+        int64_t raw_timeout = req.timeout_ms > 0 ? req.timeout_ms : cfg_.timeout_ms;
+        int64_t timeout_ms = std::clamp<int64_t>(raw_timeout > 0 ? raw_timeout : 30000, 1, kMaxTimeoutMs);
 
         resp.check = req.check;
         if (req.check && (req.reset || req.diff_opt)) {
@@ -727,7 +741,7 @@ public:
                 argv.push_back("--");
                 for (const auto& a : req.args) argv.push_back(a);
             }
-            auto dr = proc::run(argv, cfg_.workspace, envp, timeout_ms * 2 + 5000, cfg_.max_artifact_total_bytes);
+            auto dr = proc::run(argv, cfg_.workspace, envp, timeout_ms * 2 + 5000, cfg_.max_artifact_total_bytes, cancel);
             resp.dropped_out = dr.dropped_out;
             resp.dropped_err = dr.dropped_err;
             lb.stop();
@@ -773,7 +787,7 @@ public:
                 finalize_total(resp, total_t0);
                 return resp;
             }
-            std::string tmp_bin = bin_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(++sock_seq_);
+            std::string tmp_bin = cfg_.cache_dir + "/.cell-" + key + ".tmp." + std::to_string(getpid()) + "." + std::to_string(++sock_seq_);
             std::string dep_path;
             std::vector<std::string> argv = {
                 cfg_.ftlc_bin,
@@ -799,7 +813,7 @@ public:
             argv.push_back(src_path);
 
             auto envp = filter_env(cfg_.allow_env);
-            auto cr = proc::run(argv, cfg_.workspace, envp, std::max<int64_t>(timeout_ms, 60000));
+            auto cr = proc::run(argv, cfg_.workspace, envp, std::max<int64_t>(timeout_ms, 60000), 4 * 1024 * 1024, cancel);
             resp.dropped_err = cr.dropped_err;
             unlink(src_path.c_str());
             if (!dep_path.empty()) {
@@ -880,7 +894,7 @@ public:
             err_obs = {&ubsan_tracker, &UbsanTracker::on_chunk_trampoline};
         }
 
-        auto rr = proc::run(run_argv, cfg_.workspace, envp, timeout_ms, cfg_.max_artifact_total_bytes, nullptr, err_obs);
+        auto rr = proc::run(run_argv, cfg_.workspace, envp, timeout_ms, cfg_.max_artifact_total_bytes, cancel, err_obs);
         if (req.ubsan) ubsan_tracker.finish();
         resp.dropped_out = rr.dropped_out;
         resp.dropped_err += rr.dropped_err;
@@ -1032,21 +1046,34 @@ private:
                 i = std::min(code.size(), i + 2);
                 continue;
             }
-            // Raw string literal: R"delim(...)delim"
-            if (c == 'R' && i + 1 < code.size() && code[i + 1] == '"') {
-                size_t dstart = i + 2;
-                size_t paren = code.find('(', dstart);
-                if (paren != std::string_view::npos && paren - dstart <= 16) {
-                    std::string end_tok = ")" + std::string(code.substr(dstart, paren - dstart)) + "\"";
-                    size_t close_pos = code.find(end_tok, paren + 1);
-                    i = (close_pos == std::string_view::npos) ? code.size() : close_pos + end_tok.size();
-                    prev_nonws = '"';
-                    continue;
+            // Raw string literal: (R|LR|uR|UR|u8R)"delim(...)delim"
+            if (!(std::isalnum(static_cast<unsigned char>(prev_nonws)) || prev_nonws == '_')) {
+                size_t rpos = std::string_view::npos;
+                if (code.substr(i).starts_with("u8R\"")) rpos = i + 2;
+                else if ((c == 'L' || c == 'u' || c == 'U') && i + 2 < code.size() &&
+                         code[i + 1] == 'R' && code[i + 2] == '"') rpos = i + 1;
+                else if (c == 'R' && i + 1 < code.size() && code[i + 1] == '"') rpos = i;
+                if (rpos != std::string_view::npos) {
+                    size_t dstart = rpos + 2;
+                    size_t paren = code.find('(', dstart);
+                    if (paren != std::string_view::npos && paren - dstart <= 16) {
+                        std::string end_tok = ")" + std::string(code.substr(dstart, paren - dstart)) + "\"";
+                        size_t close_pos = code.find(end_tok, paren + 1);
+                        i = (close_pos == std::string_view::npos) ? code.size() : close_pos + end_tok.size();
+                        prev_nonws = '"';
+                        continue;
+                    }
                 }
             }
-            // Digit separator inside numeric literal (e.g. 1'000): skip literal cleanly.
-            if (c == '\'' && std::isalnum(static_cast<unsigned char>(prev_nonws))) {
+            // Numeric literal (including C++14 digit separators like 1'000 and 0xFF'AA).
+            if (std::isdigit(static_cast<unsigned char>(c)) &&
+                !(std::isalnum(static_cast<unsigned char>(prev_nonws)) || prev_nonws == '_')) {
                 ++i;
+                while (i < code.size() &&
+                       (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '\'' || code[i] == '.')) {
+                    ++i;
+                }
+                prev_nonws = '0';
                 continue;
             }
             if (c == '"' || c == '\'') {
@@ -1914,9 +1941,72 @@ private:
             std::string_view visible(field);
             if (saved < field.size()) visible.remove_prefix(saved);
             auto preview = fs::truncate_head_tail(visible, room, omitted);
-            if (saved < field.size()) lost += omitted;
             json::repair_utf8(preview);
-            field = fs::truncate_head_tail(preview, room, omitted) + trailer;
+            if (preview.size() > room) {
+                auto utf8_repaired_step = [](std::string_view s, size_t pos, size_t& rep_len) -> size_t {
+                    unsigned char c = static_cast<unsigned char>(s[pos]);
+                    if (c < 0x80) { rep_len = 1; return 1; }
+                    if (size_t w = json::utf8_width(s, pos)) { rep_len = w; return w; }
+                    rep_len = 3;
+                    return 1;
+                };
+                if (room < 96) {
+                    std::string out;
+                    size_t pos = 0;
+                    while (pos < visible.size()) {
+                        size_t rl = 0;
+                        size_t raw = utf8_repaired_step(visible, pos, rl);
+                        if (out.size() + rl > room) break;
+                        if (rl == 3 && raw == 1) out += "\xEF\xBF\xBD";
+                        else out.append(visible.data() + pos, raw);
+                        pos += raw;
+                    }
+                    omitted = visible.size() - pos;
+                    preview = std::move(out);
+                } else {
+                    constexpr size_t kMarkerReserve = 48;
+                    size_t content_budget = room - kMarkerReserve;
+                    size_t tail_budget = std::min<size_t>(content_budget / 3, 4096);
+                    size_t head_budget = content_budget - tail_budget;
+                    std::string head;
+                    size_t hpos = 0;
+                    while (hpos < visible.size()) {
+                        size_t rl = 0;
+                        size_t raw = utf8_repaired_step(visible, hpos, rl);
+                        if (head.size() + rl > head_budget) break;
+                        if (rl == 3 && raw == 1) head += "\xEF\xBF\xBD";
+                        else head.append(visible.data() + hpos, raw);
+                        hpos += raw;
+                    }
+                    size_t tail_scan_start = visible.size() > hpos + tail_budget ? visible.size() - tail_budget : hpos;
+                    std::string tail_rep;
+                    std::vector<std::pair<size_t, size_t>> tok_offsets;
+                    for (size_t p = tail_scan_start; p < visible.size();) {
+                        tok_offsets.emplace_back(p, tail_rep.size());
+                        size_t rl = 0;
+                        size_t raw = utf8_repaired_step(visible, p, rl);
+                        if (rl == 3 && raw == 1) tail_rep += "\xEF\xBF\xBD";
+                        else tail_rep.append(visible.data() + p, raw);
+                        p += raw;
+                    }
+                    size_t t_raw = visible.size();
+                    size_t t_rep = tail_rep.size();
+                    for (auto it = tok_offsets.rbegin(); it != tok_offsets.rend(); ++it) {
+                        if (tail_rep.size() - it->second > tail_budget) break;
+                        t_raw = it->first;
+                        t_rep = it->second;
+                    }
+                    omitted = t_raw > hpos ? t_raw - hpos : 0;
+                    if (omitted == 0) {
+                        preview = head + tail_rep.substr(t_rep);
+                    } else {
+                        preview = head + "\n... [" + std::to_string(omitted) + " bytes omitted] ...\n" +
+                                  tail_rep.substr(t_rep);
+                    }
+                }
+            }
+            if (saved < field.size()) lost += omitted;
+            field = std::move(preview) + trailer;
         };
 
         auto available = [&]() {

@@ -880,6 +880,115 @@ cm::grep_json("needle", "", "search-*.txt", 2);
     print("  [ok] search limits, exact fits and walk limits")
 
 
+def test_vetting_round1_regressions(ws, cache, sock):
+    # 1. patch_lines preserves caller order for multiple insert_after / insert_before on same anchor.
+    (ws / "multi_ins.txt").write_text("L1\nL2\nL3\n")
+    rc, d = eval_json(r'''
+auto h = cm::read("multi_ins.txt", 1, 3, 1);
+size_t p = h.find("2:");
+std::string a2 = h.substr(p, h.find('|', p) - p);
+cm::patch_lines("multi_ins.txt", {
+    {"insert_before", a2, "", "B1"},
+    {"insert_before", a2, "", "B2"},
+    {"insert_after", a2, "", "A1"},
+    {"insert_after", a2, "", "A2"},
+});
+''', ws, cache)
+    assert rc == 0 and (ws / "multi_ins.txt").read_text() == "L1\nB1\nB2\nL2\nA1\nA2\nL3\n", (d, (ws / "multi_ins.txt").read_text())
+
+    # 2. Relative --cache-dir and relative --ftlc work when --workspace differs from CWD.
+    rel_base = ws.parent / "relcwd"
+    rel_base.mkdir(exist_ok=True)
+    ftlc_real = Path(shutil.which(os.environ.get("FTLC_BIN") or "ftlc") or Path.home() / ".local/bin/ftlc").resolve()
+    rel_ftlc = rel_base / "local_ftlc"
+    if not rel_ftlc.exists():
+        rel_ftlc.symlink_to(ftlc_real)
+    r_rel = subprocess.run(
+        [BIN, "eval", "--json", "--workspace", str(ws), "--cache-dir", "./relcache",
+         "--ftlc", "./local_ftlc", 'std::puts("rel-ok");'],
+        cwd=str(rel_base), capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert r_rel.returncode == 0 and json.loads(r_rel.stdout)["stdout"].strip() == "rel-ok", (r_rel.stdout, r_rel.stderr)
+    assert (rel_base / "relcache").is_dir()
+
+    # 3. has_main_function handles L'"', u'{', u8'{', and u8R"(...)" raw strings.
+    rc, d = eval_json('wchar_t q = L\'"\'; char16_t b = u\'{\';\nint main() { std::printf("%d%d\\n", q==\'"\', b==\'{\'); return 0; }', ws, cache)
+    assert rc == 0 and d["stdout"].strip() == "11", d
+    rc, d = eval_json('const auto* s = u8R"( " int main() {} " )"; std::puts(reinterpret_cast<const char*>(s));', ws, cache)
+    assert rc == 0 and "int main()" in d["stdout"], d
+
+    # 4. 16 MiB artifact_write succeeds over loopback RPC (not dropped by 16 MiB raw wire cap).
+    rc, d = eval_json('auto p = cm::artifact_write("full16m", std::string(16 * 1024 * 1024, \'A\')); std::puts(p.c_str());', ws, cache)
+    assert rc == 0 and d["ok"] and Path(d["stdout"].strip()).stat().st_size == 16 * 1024 * 1024, d
+
+    # 5. Unsaved invalid UTF-8 output under full artifact quota reports nonzero stdout_dropped_bytes and single marker.
+    code_utf8_drop = (
+        'for (int i = 0; i < 64; ++i) cm::artifact_write("q" + std::to_string(i), "x");\n'
+        'std::string bad(150, static_cast<char>(0xff));\n'
+        'std::fwrite(bad.data(), 1, bad.size(), stdout);'
+    )
+    rc, d = eval_json(code_utf8_drop, ws, cache, extra=["--max-output-bytes", "256"])
+    assert rc == 0 and d["ok"] and d.get("stdout_dropped_bytes", 0) > 0, d
+    assert d["stdout"].count("bytes omitted") <= 1, d
+
+    # 6. Huge timeout_ms clamps safely instead of overflowing steady_clock nanoseconds.
+    rc, d = eval_json('std::puts("big-tmo-ok");', ws, cache, extra=["--timeout-ms", "9223372036854775807"])
+    assert rc == 0 and d["ok"] and d["stdout"].strip() == "big-tmo-ok", d
+
+    # 7. clean_terminal_output preserves text before \r\x1b[0m\n, \r\x1b[0m, and \r\r\n.
+    rc, d = eval_json(r'''
+auto s1 = cm::sh("printf 'status: OK\\r\\033[0m\\n'").text();
+auto s2 = cm::sh("printf 'status: OK\\r\\033[0m'").text();
+auto s3 = cm::sh("printf 'hello\\r\\r\\n'").text();
+std::printf("%s|%s|%s", s1.c_str(), s2.c_str(), s3.c_str());
+''', ws, cache)
+    assert rc == 0 and d["stdout"] == "status: OK\n|status: OK|hello\n", repr(d["stdout"])
+
+    # 8. CLI forwards positional cell arguments after '--' and MCP rejects fractional max_output_bytes.
+    r_args = run_cli(["eval", "--json", 'int main(int argc, char** argv){ std::printf("%d:%s\\n", argc, argv[1]); return 0; }', "--", "hello"], ws, cache)
+    assert r_args.returncode == 0 and json.loads(r_args.stdout)["stdout"].strip() == "2:hello", (r_args.stdout, r_args.stderr)
+    p_frac = subprocess.Popen(
+        [BIN, "mcp", "--workspace", str(ws), "--cache-dir", str(cache)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    out_frac, _ = p_frac.communicate(json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "ftlc_eval", "arguments": {"code": "return 0;", "max_output_bytes": 256.9}}
+    }) + "\n", timeout=10)
+    assert json.loads(out_frac).get("error", {}).get("code") == -32602, out_frac
+
+    # 9. SIGTERM to daemon cancels an in-flight long-running cell promptly.
+    sig_sock = ws.parent / "sig-cancel.sock"
+    proc = subprocess.Popen(
+        [BIN, "serve", "--workspace", str(ws), "--cache-dir", str(cache), "--socket", str(sig_sock)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for _ in range(100):
+            if sig_sock.exists():
+                break
+            time.sleep(0.01)
+        assert sig_sock.exists()
+        cli_p = subprocess.Popen(
+            [BIN, "eval", "--workspace", str(ws), "--cache-dir", str(cache), "--socket", str(sig_sock),
+             "--timeout-ms", "30000", 'cm::sh("sleep 30", "", 30000);'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.25)
+        t0 = time.perf_counter()
+        proc.terminate()
+        rc_d = proc.wait(timeout=5)
+        dt = time.perf_counter() - t0
+        cli_p.wait(timeout=5)
+        assert rc_d == 0 and dt < 3.0, (rc_d, dt)
+        assert not sig_sock.exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    print("  [ok] Round 1 vetting regressions (patch_lines order, relative dirs, has_main, 16MiB RPC, UTF-8 loss, timeout clamp, CR+ANSI, CLI args, SIGTERM cancel)")
+
+
 def test_compiler_swap(ws, cache, sock):
     # Use two real compiler files, even when only one release is installed.
     original = Path(shutil.which(os.environ.get("FTLC_BIN") or "ftlc") or
@@ -1225,6 +1334,7 @@ def main():
         test_diagnostic_retention(ws, cache)
         test_output_integrity(ws, cache)
         test_search_completeness(ws, cache)
+        test_vetting_round1_regressions(ws, cache, sock)
         print("ALL E2E TESTS PASSED")
 
 

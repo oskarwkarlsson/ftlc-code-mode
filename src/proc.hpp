@@ -98,7 +98,8 @@ inline RunResult run(const std::vector<std::string>& argv,
         res.err = "empty command";
         return res;
     }
-    int64_t eff_timeout_ms = (timeout_ms > 0) ? timeout_ms : 30000;
+    constexpr int64_t kMaxTimeoutMs = 86'400'000;  // 24h cap prevents steady_clock ns overflow
+    int64_t eff_timeout_ms = (timeout_ms > 0) ? std::min<int64_t>(timeout_ms, kMaxTimeoutMs) : 30000;
 
     std::string exe = resolve_executable(argv[0], envp);
     if (exe.empty()) {
