@@ -4,9 +4,12 @@
 
 # ftlc-code-mode
 
-A **fast C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/ftlc)** — giving AI coding agents native-speed compute, workspace-confined loopback tools, and aggressive context-token savings in a **single zero-dependency static binary** (~620 KB, compiled by FTLC itself in ~150–210 ms).
+A **C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/ftlc)**. Agents can batch workspace operations and native computation in a single cell. The runtime is a static binary (~648 KiB) and uses the FTLC compiler to build cells.
 
 [Install](#install-and-update) · [Update](#update-code-mode-and-ftlc) · [Agent skill](#companion-skill-for-coding-agents) · [MCP setup](#use-as-an-mcp-server)
+
+> **29 December 2026 · [Commit ef2e24b](https://github.com/oskarwkarlsson/ftlc-code-mode/commit/ef2e24bf510d2f7afe5c03d036f67323f9146650)**
+> Tested with FTLC 0.5.4. The installer now includes the shared skill for Codex, Claude and Cursor. If you installed an earlier version, rerun the [curl installer](#install-and-update) once to get the skill and the new updater.
 
 ## Why `ftlc-code-mode`?
 
@@ -45,21 +48,26 @@ The installer builds GitHub `main` in a temporary directory and puts `ftlc-code-
 
 ### Update Code Mode and FTLC
 
+Tested with [FTLC 0.5.4](https://github.com/rysana-os/ftlc/releases/tag/0.5.4) on x86-64 Linux. Run `ftlc-update --compiler` to upgrade an existing local compiler. Restart any running Code Mode servers after saving your session data. The compiler version is part of each cell's cache key, so you can leave the cache in place.
+
 ```sh
 ftlc-update --check      # Compare versions without installing
 ftlc-update              # Rebuild Code Mode, keeping the compiler
 ftlc-update --compiler   # Upgrade the local compiler and rebuild Code Mode
+ftlc-update --no-skill   # Leave agent skills untouched on this run
 ftlc-update --source .   # Rebuild from the current trusted checkout
 ftlc-update --help       # Show all options
 ```
 
 For a custom directory or a trusted local checkout, run `INSTALL_DIR="$HOME/tools/bin" bash scripts/install.sh --source .` and add that directory to `PATH`. The helper remembers its directory. If you manage FTLC elsewhere, keep `FTLC_BIN` set to its absolute path for both installation and execution, and update that compiler separately.
 
-Save any session data you need, then restart running MCP servers or daemons after updating. A failed download, checksum or build leaves the existing installation in place. To roll back Code Mode, rerun the local command from a trusted earlier checkout containing the installer.
+A failed download, checksum or build leaves the existing installation in place. To roll back Code Mode, rerun the local command from a trusted earlier checkout containing the installer.
 
 ### Companion skill for coding agents
 
-The [FTLC Code Mode skill](skills/ftlc-code-mode/SKILL.md) shows agents how to batch searches, spot incomplete results, keep output small and reuse session state. Copy or symlink the entire `skills/ftlc-code-mode` directory into your agent’s skills directory, then reload skills. Once the runtime is installed, [configure MCP](#use-as-an-mcp-server) or use the CLI.
+The [FTLC Code Mode skill](skills/ftlc-code-mode/SKILL.md) shows agents how to batch searches, spot incomplete results, keep output small and reuse session state. The installer and `ftlc-update` maintain a shared copy in `~/.agent/skills/ftlc-code-mode`. They link it into `~/.agents/skills` for Codex, `~/.claude/skills` for Claude and `~/.cursor/skills` for Cursor. Updates preserve local edits and existing links.
+
+Reload skills or start a new agent session. [Configure MCP](#use-as-an-mcp-server) or use the CLI. To skip skill installation, append `-s -- --no-skill` after `bash` in the curl command above.
 
 Try asking your agent to “Use ftlc-code-mode to count how many headers under src mention SearchInfo, then show where it’s defined.”
 
