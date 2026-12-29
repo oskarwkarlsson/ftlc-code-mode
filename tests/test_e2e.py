@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -229,6 +230,15 @@ def test_daemon_state_and_defs(ws, cache, sock):
         rdef = run_cli(["def", "inline int square(int x) { return x * x; }"], ws, cache, sock=sock)
         assert rdef.returncode == 0, rdef.stderr
 
+        check = run_cli(["check", "--json", 'cm::state_put("sq", std::to_string(square(9)));'],
+                        ws, cache, sock=sock)
+        assert check.returncode == 0 and json.loads(check.stdout)["check"], check
+        assert eval_json('return cm::state_get("sq") ? 1 : 0;', ws, cache, sock=sock)[0] == 0
+        run_cli(["def", "inline int bad(int i){int a[2]={}; return a[i];}"], ws, cache, sock=sock)
+        rc, san = eval_json('volatile int i=3; std::printf("%d",bad(i));', ws, cache,
+                            sock=sock, extra=["--ubsan"])
+        assert rc and san["ubsan_errors"] and "defs:" in san["stderr"], san
+
         # Cell 1 uses defs + stores state
         rc1, d1 = eval_json('cm::state_put("sq", std::to_string(square(9))); std::printf("saved\\n");',
                             ws, cache, sock=sock)
@@ -311,6 +321,17 @@ def test_mcp_stdio(ws, cache):
     # With --mcp-structured, structuredContent IS included.
     resps2 = run_mcp(["--mcp-structured"], [reqs[4]])
     assert "structuredContent" in resps2[0]["result"], resps2
+    assert "check" in resps[1]["result"]["tools"][0]["inputSchema"]["properties"]
+    probe = {"code": 'cm::write("unexpected", "ran");', "check": True}
+    calls = [
+        {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+         "params": {"name": "ftlc_eval", "arguments": args}}
+        for i, args in enumerate([probe, dict(probe, check="yes"), dict(probe, diff_opt=True)], 1)
+    ]
+    checked, invalid, conflict = run_mcp(["--mcp-structured"], calls)
+    assert checked["result"]["structuredContent"]["check"]
+    assert invalid["error"]["code"] == -32602 and conflict["result"]["isError"]
+    assert not (ws / "unexpected").exists()
     print("  [ok] MCP stdio (no duplicate structuredContent by default, opt-in works)")
 
 
@@ -806,6 +827,92 @@ cm::grep_json("needle", "", "search-*.txt", 2);
     print("  [ok] search limits, exact fits and walk limits")
 
 
+def test_compiler_swap(ws, cache, sock):
+    # Use two real compiler files, even when only one release is installed.
+    original = Path(shutil.which(os.environ.get("FTLC_BIN") or "ftlc") or
+                    Path.home() / ".local/bin/ftlc").resolve()
+    alternate = ws.parent / "alternate"
+    if "FTLC_TEST_OTHER" in os.environ:
+        alternate = Path(os.environ["FTLC_TEST_OTHER"]).resolve()
+    else:
+        shutil.copy2(original, alternate)
+    link = ws.parent / "compiler"
+    link.symlink_to(original)
+    for mode in ("serve", "mcp"):
+        cmd = [BIN, mode, "--workspace", str(ws), "--cache-dir", str(cache),
+               "--socket", str(sock), "--ftlc", str(link), "--mcp-structured"]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                if mode == "serve":
+                    for _ in range(100):
+                        if sock.exists():
+                            break
+                        time.sleep(0.01)
+                    assert sock.exists()
+                code = f'std::puts("swap-{mode}");'
+                for i, compiler in enumerate([original, alternate, alternate, original]):
+                    pending = ws.parent / "pending"
+                    pending.symlink_to(compiler)
+                    pending.replace(link)
+                    version = subprocess.check_output([compiler, "--version"], text=True).strip()
+                    if mode == "serve":
+                        rc, d = eval_json(code, ws, cache, sock=sock)
+                        assert rc == 0
+                        status = json.loads(run_cli(["status"], ws, cache, sock=sock).stdout)
+                    else:
+                        def request(name, args, request_id):
+                            call = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                                    "params": {"name": name, "arguments": args}}
+                            print(json.dumps(call), file=proc.stdin, flush=True)
+                            return json.loads(proc.stdout.readline())["result"]["structuredContent"]
+
+                        d = request("ftlc_eval", {"code": code}, 2*i)
+                        status = request("ftlc_status", {}, 2*i+1)
+                    assert status["ftlc_version"] == version, status
+                    assert d["ok"] and d["cache_hit"] == (i >= 2), (mode, i, d)
+            finally:
+                if mode == "serve":
+                    run_cli(["stop"], ws, cache, sock=sock)
+                proc.stdin.close()
+                proc.wait(timeout=5)
+    print("  [ok] live compiler replacement and rollback in MCP and daemon")
+
+
+def test_check_and_runtime_reports(ws, cache):
+    code = 'cm::write("after-check", "ran");'
+    for hit in (False, True):
+        r = run_cli(["check", "--json", code], ws, cache)
+        d = json.loads(r.stdout)
+        assert d["ok"] and d["check"] and d["cache_hit"] == hit and d["run_ms"] == 0
+        assert not (ws / "after-check").exists()
+    assert eval_json(code, ws, cache)[1]["cache_hit"]
+    assert (ws / "after-check").read_text() == "ran"
+    for flag in ["--diff-opt", "--reset"]:
+        assert run_cli(["check", flag, code], ws, cache).returncode != 0
+    r = run_cli(["check", "--json", 'extern int missing();\nint main(){return missing();}'], ws, cache)
+    err = json.loads(r.stdout)["diagnostics"][0]
+    assert r.returncode and err["notes"][0]["line"] == 2 and err["notes"][0]["file"] == "cell", err
+    for size in ("256", "1024"):
+        r = run_cli(["check", "--max-output-bytes", size, 'std::map<int,int> x;'], ws, cache)
+        assert r.returncode and "<map>" in r.stdout and len(r.stdout.encode()) <= int(size)
+    perf = 'std::string s; for(int i=0;i<100;i++) s=s+"a"; std::puts(s.c_str());'
+    r = run_cli(["check", "--wall", "--json", perf], ws, cache)
+    warning = next(d for d in json.loads(r.stdout)["diagnostics"] if d.get("flag") == "-Wstring-concat-loop")
+    assert warning["help"] and warning["fixits"][0]["file"] == "cell"
+    unsafe = 'int a[2]={};\nvolatile int i=3;\nstd::printf("%d",a[i]);'
+    for hit in (False, True):
+        rc, d = eval_json(unsafe, ws, cache, extra=["--ubsan"])
+        assert rc and not d["ok"] and d["exit_code"] == 0 and d["ubsan_errors"] == 1, d
+        assert "cell:3:" in d["stderr"] and d["cache_hit"] == hit, d
+    header = ws / "ub.hpp"
+    header.write_text("inline int bad(int i){int a[2]={};return a[i];}")
+    rc, d = eval_json(f'#include "{header}"\nvolatile int i=3; std::printf("%d",bad(i));',
+                      ws, cache, extra=["--ubsan"])
+    assert rc and d["ubsan_errors"] and f"{header}:1:" in d["stderr"], d
+    print("  [ok] compile-only checks, linked notes, performance warnings and UBSan locations")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -819,6 +926,8 @@ def main():
 
         print("Running ftlc-code-mode E2E tests...")
         test_cold_and_cached(ws, cache)
+        test_check_and_runtime_reports(ws, cache)
+        test_compiler_swap(ws, cache, sock)
         test_full_main_and_includes(ws, cache)
         test_diagnostics_and_fixits(ws, cache)
         test_loopback_tools_and_grep_cap(ws, cache)

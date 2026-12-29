@@ -43,6 +43,21 @@ struct Diagnostic {
     std::string label;
     std::string fixit;
     bool fix_applies = false;
+    std::string flag, help;
+    std::vector<json::Value> notes, fixes;
+
+    void read_details(const json::Value& v) {
+        flag = std::string(v.str_or("flag"));
+        help = std::string(v.str_or("help"));
+        if (auto* a = v.get("notes"); a && a->is_array()) notes = a->arr;
+        if (auto* a = v.get("fixits"); a && a->is_array()) fixes = a->arr;
+        if (!fixes.empty()) {
+            fixit = std::string(fixes.front().str_or("text"));
+            if (auto inc = fixes.front().str_or("include"); !inc.empty())
+                fixit = "#include <" + std::string(inc) + ">";
+            fix_applies = fixes.front().bool_or("applies");
+        }
+    }
 
     std::string render() const {
         std::string out;
@@ -53,6 +68,22 @@ struct Diagnostic {
         out += severity + ": " + message;
         if (!label.empty()) out += " (" + label + ")";
         if (!fixit.empty()) out += " [fix: " + fixit + "]";
+        if (!flag.empty()) out += " [" + flag + "]";
+        if (!help.empty()) out += "\n  help: " + help;
+        for (size_t i = 1; i < fixes.size(); ++i) {
+            auto inc = fixes[i].str_or("include");
+            std::string text = inc.empty() ? std::string(fixes[i].str_or("text"))
+                                           : "#include <" + std::string(inc) + ">";
+            out += "\n  fix: " + text;
+        }
+        for (const auto& note : notes) {
+            out += "\n  note: ";
+            if (note.int_or("line") > 0) {
+                out += std::string(note.str_or("file")) + ":" + std::to_string(note.int_or("line"))
+                     + ":" + std::to_string(note.int_or("col")) + ": ";
+            }
+            out += note.str_or("message");
+        }
         out.push_back('\n');
         json::repair_utf8(out);
         return out;
@@ -67,6 +98,10 @@ struct Diagnostic {
         o.set("message", message);
         if (!label.empty()) o.set("label", label);
         if (!fixit.empty()) o.set("fixit", fixit);
+        if (!flag.empty()) o.set("flag", flag);
+        if (!help.empty()) o.set("help", help);
+        if (!notes.empty()) o.set("notes", json::Value::array()).arr = notes;
+        if (!fixes.empty()) o.set("fixits", json::Value::array()).arr = fixes;
         if (fix_applies) o.set("fix_applies", true);
         return o;
     }
@@ -79,15 +114,18 @@ struct EvalRequest {
     int64_t timeout_ms = 0;  // 0 = config default
     size_t max_output_bytes = 0;  // 0 = config default
     bool reset = false;
+    bool check = false;
     bool diff_opt = false;
     bool cache = true;
-    bool extra_check = false;  // -Wall
+    bool extra_check = false;  // -Wall and -Wperf
     bool ubsan = false;        // -fsanitize=undefined
     std::vector<std::string> args;
 };
 
 struct EvalResponse {
     bool ok = false;
+    bool check = false;
+    int64_t ubsan_errors = 0;
     bool cache_hit = false;
     bool compile_failed = false;
     bool timed_out = false;
@@ -114,6 +152,8 @@ struct EvalResponse {
     json::Value to_json() const {
         json::Value o = json::Value::object();
         o.set("ok", ok);
+        if (check) o.set("check", true);
+        if (ubsan_errors) o.set("ubsan_errors", ubsan_errors);
         o.set("cache_hit", cache_hit);
         o.set("compile_failed", compile_failed);
         o.set("timed_out", timed_out);
@@ -158,6 +198,8 @@ struct EvalResponse {
     static EvalResponse from_json(const json::Value& v) {
         EvalResponse r;
         r.ok = v.bool_or("ok");
+        r.check = v.bool_or("check");
+        r.ubsan_errors = v.int_or("ubsan_errors");
         r.cache_hit = v.bool_or("cache_hit");
         r.compile_failed = v.bool_or("compile_failed");
         r.timed_out = v.bool_or("timed_out");
@@ -185,6 +227,7 @@ struct EvalResponse {
                 d.label = std::string(item.str_or("label"));
                 d.fixit = std::string(item.str_or("fixit"));
                 d.fix_applies = item.bool_or("fix_applies");
+                d.read_details(item);
                 r.diagnostics.push_back(std::move(d));
             }
         }
@@ -237,12 +280,15 @@ struct EvalResponse {
         if (timed_out) out += "timeout";
         else if (compile_failed) out += "compile-err";
         else if (diff_opt_mismatch) out += "diff-opt-mismatch";
-        else if (ok) out += "ok";
+        else if (ubsan_errors) out += "ubsan-error";
+        else if (ok) out += check ? "checked" : "ok";
         else out += "exit " + std::to_string(exit_code);
         out += " | -O" + opt + " ";
         if (cache_hit) out += "hit ";
         else out += "compile " + std::to_string(compile_ms) + "ms ";
-        out += "run " + std::to_string(run_ms) + "ms";
+        if (check) out += "not run";
+        else out += "run " + std::to_string(run_ms) + "ms";
+        if (ubsan_errors) out += " | ubsan " + std::to_string(ubsan_errors);
         if (dropped_out) out += " | stdout lost " + std::to_string(dropped_out) + "B";
         if (dropped_err) out += " | stderr lost " + std::to_string(dropped_err) + "B";
         if (!state_set.empty() || !state_del.empty()) {
@@ -530,25 +576,14 @@ public:
         if (!fs::read_file(prelude_path, existing, err) || existing != kPreludeHeader) {
             fs::write_atomic(prelude_path, kPreludeHeader, err);
         }
-        // Query FTLC version once for build cache keying; fall back to bin path + stat.
-        auto vr = proc::run({cfg_.ftlc_bin, "--version"}, cfg_.workspace, filter_env(cfg_.allow_env), 5000);
-        if (vr.ok()) {
-            ftlc_version_ = std::string(fs::strip_eol(vr.out));
-        } else {
-            struct stat st {};
-            if (stat(cfg_.ftlc_bin.c_str(), &st) == 0) {
-                ftlc_version_ = "ftlc-unknown:" + cfg_.ftlc_bin + ":" + std::to_string(st.st_size) + ":" +
-                                std::to_string(st.st_mtim.tv_sec);
-            } else {
-                ftlc_version_ = "ftlc-unknown:" + cfg_.ftlc_bin;
-            }
-        }
+        refresh_compiler();
     }
 
     const Config& config() const { return cfg_; }
     const std::string& ftlc_version() const { return ftlc_version_; }
 
     json::Value status() {
+        refresh_compiler();
         std::lock_guard<std::mutex> lk(sessions_mu_);
         json::Value o = json::Value::object();
         o.set("ftlc", cfg_.ftlc_bin);
@@ -602,12 +637,22 @@ public:
     EvalResponse eval(const EvalRequest& req) {
         auto total_t0 = std::chrono::steady_clock::now();
         EvalResponse resp;
+        refresh_compiler();
         tools_.artifacts() = {};
         resp.text_limit = req.max_output_bytes >= 256 ? req.max_output_bytes : cfg_.max_output_bytes;
         resp.session = req.session.empty() ? "default" : req.session;
         resp.opt = normalize_opt(req.opt.empty() ? cfg_.default_opt : req.opt);
         int64_t timeout_ms = req.timeout_ms > 0 ? req.timeout_ms : cfg_.timeout_ms;
 
+        resp.check = req.check;
+        if (req.check && (req.reset || req.diff_opt)) {
+            resp.error = "check cannot be combined with reset or diff_opt";
+            return resp;
+        }
+        if (req.ubsan && req.diff_opt) {
+            resp.error = "run ubsan separately from diff_opt to capture sanitizer reports";
+            return resp;
+        }
         SessionState& state = get_session(resp.session);
         if (req.reset) state.clear();
         (void)state.take_delta();  // clear stale deltas before this run
@@ -621,21 +666,22 @@ public:
         int preamble_lines = 1;  // #include "cm_prelude.hpp"\n
         std::string src = wrap_cell(req.code, defs, user_line_offset, top_lines);
 
-        std::string key_input = ftlc_version_ + "\n" + resp.opt + "\n" +
+        std::string key_input = compiler_id_ + "\n" + ftlc_version_ + "\n" + resp.opt + "\n" +
                                 (req.extra_check ? "W" : "") + (req.ubsan ? "U" : "") + "\n" +
                                 prelude_hash_ + "\n" + src;
         std::string key = ftl::sha256_hex(key_input).substr(0, 24);
         uint64_t src_id = ++sock_seq_;
         std::string src_path = source_dir_ + "/cell-" + key + "-" + std::to_string(getpid()) + "-" +
                                std::to_string(src_id) + ".cpp";
+        SourceMap mapping{src_path, preamble_lines, defs_lines, top_lines, user_line_offset};
         std::string bin_path = cfg_.cache_dir + "/cell-" + key;
 
-        // FTLC supplies no dependency manifest. Even a macro or conditional can
+        // A dependency file misses absent optional headers and embedded assets. A macro can
         // pull in a changed header. Check user inputs, not our hashed prelude.
         auto may_preprocess = [](std::string_view s) {
             return s.contains('#') || s.contains("%:") || s.contains("%\\") || s.contains(".incbin");
         };
-        bool use_cache = req.cache && cfg_.cache_enabled && !req.diff_opt && !req.extra_check &&
+        bool use_cache = !compiler_id_.empty() && req.cache && cfg_.cache_enabled && !req.diff_opt && !req.extra_check &&
                          !may_preprocess(req.code) && !may_preprocess(defs);
         std::string env_err;
 
@@ -665,8 +711,10 @@ public:
                 cfg_.ftlc_bin, "--diff-opt", "--diagnostics-format=json",
                 "-O" + resp.opt, "-I", source_dir_,
             };
-            if (req.extra_check) argv.push_back("-Wall");
-            if (req.ubsan) argv.push_back("-fsanitize=undefined");
+            if (req.extra_check) {
+                argv.push_back("-Wall");
+                argv.push_back("-Wperf");
+            }
             argv.push_back(src_path);
             if (!req.args.empty()) {
                 argv.push_back("--");
@@ -680,7 +728,7 @@ public:
             resp.run_ms = dr.elapsed_ms;
             resp.exit_code = dr.exit_code;
             resp.timed_out = dr.timed_out;
-            parse_diagnostics(dr.err, src_path, preamble_lines, defs_lines, top_lines, user_line_offset, resp);
+            parse_diagnostics(dr.err, mapping, resp);
             resp.stdout_text = fs::clean_terminal_output(dr.out);
             if (dr.timed_out) {
                 resp.error = "diff-opt timed out after " + std::to_string(timeout_ms * 2 + 5000) + "ms";
@@ -723,7 +771,10 @@ public:
                 "--diagnostics-format=json",
                 "-I", source_dir_,
             };
-            if (req.extra_check) argv.push_back("-Wall");
+            if (req.extra_check) {
+                argv.push_back("-Wall");
+                argv.push_back("-Wperf");
+            }
             if (req.ubsan) argv.push_back("-fsanitize=undefined");
             argv.push_back("-o");
             argv.push_back(tmp_bin);
@@ -736,7 +787,7 @@ public:
             resp.compile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - comp_t0)
                                   .count();
-            parse_diagnostics(cr.err, src_path, preamble_lines, defs_lines, top_lines, user_line_offset, resp);
+            parse_diagnostics(cr.err, mapping, resp);
             if (!cr.ok()) {
                 unlink(tmp_bin.c_str());
                 resp.compile_failed = true;
@@ -749,6 +800,7 @@ public:
                 finalize_total(resp, total_t0);
                 return resp;
             }
+            if (use_cache && compiler_identity() != compiler_id_) use_cache = false;
             if (use_cache) {
                 if (rename(tmp_bin.c_str(), bin_path.c_str()) != 0) {
                     use_cache = false;
@@ -759,6 +811,15 @@ public:
             } else {
                 bin_path = tmp_bin;
             }
+        }
+
+        if (req.check) {
+            if (!use_cache) unlink(bin_path.c_str());
+            resp.ok = true;
+            resp.exit_code = 0;
+            apply_state_and_budget(resp, state);
+            finalize_total(resp, total_t0);
+            return resp;
         }
 
         // Start loopback server and execute the compiled binary directly.
@@ -792,7 +853,11 @@ public:
         resp.timed_out = rr.timed_out;
         resp.ok = rr.ok();
         resp.stdout_text = fs::clean_terminal_output(rr.out);
-        resp.stderr_text = fs::clean_terminal_output(rr.err);
+        resp.stderr_text += fs::clean_terminal_output(rr.err);
+        if (req.ubsan) {
+            map_ubsan(resp, mapping, key);
+            if (resp.ubsan_errors) resp.ok = false;
+        }
         if (resp.timed_out) {
             resp.error = "execution timed out after " + std::to_string(timeout_ms) + "ms";
         }
@@ -808,6 +873,30 @@ private:
     std::string source_dir_;
     std::string prelude_hash_;
     std::string ftlc_version_;
+    std::string compiler_id_;
+
+    std::string compiler_identity() const {
+        std::string path = cfg_.ftlc_bin;
+        if (!path.contains('/')) path = proc::resolve_executable(path, filter_env(cfg_.allow_env));
+        if (path.empty()) return {};
+        // proc::run changes to the workspace before executing a relative path.
+        if (path.front() != '/') path = cfg_.workspace + "/" + path;
+        struct stat st {};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
+        return path + ":" + std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino)
+            + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtim.tv_sec)
+            + ":" + std::to_string(st.st_mtim.tv_nsec) + ":" + std::to_string(st.st_ctim.tv_sec)
+            + ":" + std::to_string(st.st_ctim.tv_nsec);
+    }
+
+    void refresh_compiler() {
+        auto id = compiler_identity();
+        if (!id.empty() && id == compiler_id_) return;
+        auto vr = proc::run({cfg_.ftlc_bin, "--version"}, cfg_.workspace, filter_env(cfg_.allow_env), 5000);
+        ftlc_version_ = vr.ok() ? std::string(fs::strip_eol(vr.out)) : "ftlc-unknown:" + cfg_.ftlc_bin;
+        compiler_id_ = vr.ok() && id == compiler_identity() ? id : std::string{};
+    }
+
     std::mutex sessions_mu_;
     std::map<std::string, SessionState> sessions_;
     std::atomic<uint64_t> sock_seq_{0};
@@ -1022,13 +1111,76 @@ private:
         return prefix + body + "\nreturn 0;\n}\n";
     }
 
-    static void parse_diagnostics(const std::string& raw_err,
-                                  const std::string& src_path,
-                                  int preamble_lines,
-                                  int defs_lines,
-                                  int top_lines,
-                                  int body_line_offset,
-                                  EvalResponse& resp) {
+    struct SourceMap {
+        const std::string& path;
+        int preamble, defs, top, body;
+
+        void map(std::string& file, int64_t& line) const {
+            if (file != path) return;
+            if (line <= preamble) file = "prelude";
+            else if (line <= preamble + defs) {
+                file = "defs";
+                line -= preamble;
+            } else {
+                file = "cell";
+                line = std::max<int64_t>(1, line - (line <= preamble + defs + top ? preamble + defs : body));
+            }
+        }
+
+        void map(json::Value& item) const {
+            std::string file(item.str_or("file"));
+            if (file != path) return;
+            int64_t line = item.int_or("line");
+            map(file, line);
+            item.set("file", file);
+            item.set("line", line);
+        }
+    };
+
+    // FTLC's recoverable UBSan reports can accompany a successful process exit.
+    static void map_ubsan(EvalResponse& resp, const SourceMap& src, const std::string& key) {
+        std::string_view text = resp.stderr_text;
+        constexpr std::string_view marker = ": runtime error: ";
+        if (!text.contains(marker)) return;
+        auto number = [](std::string_view s) -> int64_t {
+            if (s.empty() || s.size() > 10) return -1;
+            int64_t n = 0;
+            for (char c : s) {
+                if (c < '0' || c > '9') return -1;
+                n = n * 10 + c - '0';
+            }
+            return n;
+        };
+        std::string result;
+        while (!text.empty()) {
+            size_t end = text.find('\n');
+            auto line = text.substr(0, end == text.npos ? text.size() : end + 1);
+            text.remove_prefix(line.size());
+            size_t msg = line.find(marker);
+            if (msg != line.npos && msg > 0) {
+                size_t col = line.rfind(':', msg - 1);
+                size_t row = col != line.npos && col ? line.rfind(':', col - 1) : line.npos;
+                if (row != line.npos && number(line.substr(col + 1, msg - col - 1)) >= 0) {
+                    int64_t ln = number(line.substr(row + 1, col - row - 1));
+                    if (ln > 0) {
+                        ++resp.ubsan_errors;
+                        auto file = line.substr(0, row);
+                        // Cached executables retain the original compiler's temporary filename.
+                        if (file.ends_with(".cpp") && file.contains("/cell-" + key + "-")) {
+                            std::string mapped = src.path;
+                            src.map(mapped, ln);
+                            result += mapped + ":" + std::to_string(ln);
+                            line.remove_prefix(col);
+                        }
+                    }
+                }
+            }
+            result.append(line);
+        }
+        resp.stderr_text = std::move(result);
+    }
+
+    static void parse_diagnostics(const std::string& raw_err, const SourceMap& src, EvalResponse& resp) {
         size_t pos = 0;
         std::string non_json;
         while (pos < raw_err.size()) {
@@ -1044,34 +1196,15 @@ private:
                     } else {
                         Diagnostic d;
                         d.severity = std::string(dv.str_or("severity", "error"));
-                        std::string f(dv.str_or("file"));
-                        int64_t ln = dv.int_or("line");
+                        d.file = std::string(dv.str_or("file"));
+                        d.line = dv.int_or("line");
                         d.col = dv.int_or("col");
-                        if (f == src_path) {
-                            if (ln <= preamble_lines) {
-                                d.file = "prelude";
-                                d.line = ln;
-                            } else if (ln <= preamble_lines + defs_lines) {
-                                d.file = "defs";
-                                d.line = ln - preamble_lines;
-                            } else if (ln <= preamble_lines + defs_lines + top_lines) {
-                                d.file = "cell";
-                                d.line = ln - preamble_lines - defs_lines;
-                            } else {
-                                d.file = "cell";
-                                d.line = std::max<int64_t>(1, ln - body_line_offset);
-                            }
-                        } else {
-                            d.file = f;
-                            d.line = ln;
-                        }
+                        src.map(d.file, d.line);
                         d.message = std::string(dv.str_or("message"));
                         d.label = std::string(dv.str_or("label"));
-                        if (const auto* fx = dv.get("fixits"); fx && fx->is_array() && !fx->arr.empty()) {
-                            const auto& first = fx->arr[0];
-                            d.fixit = std::string(first.str_or("text"));
-                            d.fix_applies = first.bool_or("applies");
-                        }
+                        d.read_details(dv);
+                        for (auto& note : d.notes) src.map(note);
+                        for (auto& fix : d.fixes) src.map(fix);
                         resp.diagnostics.push_back(std::move(d));
                     }
                 } else {
@@ -1157,6 +1290,10 @@ private:
                 first.label.clear();
                 first.fixit.clear();
                 first.fix_applies = false;
+                first.notes.clear();
+                first.fixes.clear();
+                first.flag.clear();
+                first.help.clear();
                 auto msg = std::move(first.message);
                 first.message = "[truncated]";
                 size_t overhead = first.render().size();

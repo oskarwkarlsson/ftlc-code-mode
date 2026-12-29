@@ -69,8 +69,9 @@ inline json::Value tool_definitions(const Config& cfg) {
         props.set("reset", bool_p("Clear session state and defs before running."));
         props.set("diff_opt", bool_p("Run at -O0 and -O<opt> to detect UB differences."));
         props.set("cache", bool_p("Use content-addressed build cache (default: true)."));
-        props.set("wall", bool_p("Enable -Wall warnings."));
-        props.set("ubsan", bool_p("Enable -fsanitize=undefined."));
+        props.set("check", bool_p("Compile and link without execution. Incompatible with reset and diff_opt."));
+        props.set("wall", bool_p("Enable -Wall and -Wperf warnings."));
+        props.set("ubsan", bool_p("Enable UBSan. Runtime reports fail evaluation. Run separately from diff_opt."));
 
         json::Value schema = json::Value::object();
         schema.set("type", "object");
@@ -274,6 +275,11 @@ inline int serve_stdio(const Config& cfg) {
                     }
                     er.max_output_bytes = static_cast<size_t>(*mob);
                 }
+                if (const auto* check = args.get("check"); check && !check->is_bool()) {
+                    if (!reply(rpc_error(id, -32602, "check must be a boolean"))) break;
+                    continue;
+                }
+                er.check = args.bool_or("check");
                 er.reset = args.bool_or("reset", false);
                 er.diff_opt = args.bool_or("diff_opt", false);
                 er.cache = args.bool_or("cache", true);

@@ -49,12 +49,29 @@ HOME="$other" "$dest/ftlc-update" --source "$root"
 [[ $(readlink "$other/.cursor/skills/ftlc-code-mode") == "$other/unmanaged" ]]
 
 before=$(sha256sum "$dest/ftlc-code-mode" "$dest/ftlc-update" "$compiler")
+# Exercise an actual revision change without a network checkout.
+printf 'earlier-build\n' | tee "$dest/.ftlc-code-mode.rev" >/dev/null
+"$dest/ftlc-update" --source "$root" --no-skill
+[[ $(<"$dest/.ftlc-code-mode.rev") == local ]]
+"$dest/ftlc-update" --rollback
+[[ $(<"$dest/.ftlc-code-mode.rev") == earlier-build ]]
+printf 'corrupt\n' >> "$dest/.ftlc-code-mode.previous/ftlc-code-mode"
+if "$dest/ftlc-update" --rollback; then
+    echo 'Corrupted rollback unexpectedly installed' >&2
+    exit 1
+fi
 mkdir -p "$scratch/broken/src" "$scratch/broken/scripts"
 cp "$root/build.sh" "$scratch/broken/"
 cp "$root/scripts/install.sh" "$scratch/broken/scripts/"
 printf '#error intentional install test\n' | tee "$scratch/broken/src/main.cpp" >/dev/null
 if "$dest/ftlc-update" --source "$scratch/broken"; then
     echo 'Invalid source unexpectedly installed' >&2
+    exit 1
+fi
+# A host that builds and launches but cannot evaluate a cell must fail staging.
+printf 'int main(){return 0;}\n' | tee "$scratch/broken/src/main.cpp" >/dev/null
+if "$dest/ftlc-update" --source "$scratch/broken" --no-skill; then
+    echo 'Broken cell runtime unexpectedly installed' >&2
     exit 1
 fi
 if "$dest/ftlc-update" --compiler --source "$root"; then

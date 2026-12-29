@@ -11,7 +11,7 @@ Fast C++23 Code Mode runtime powered by FTLC (`ftlc`), dogfooded as a single zer
 - `src/tools.hpp`: workspace-confined host tools (`read`, `write`, `edit`, `patch_lines`, `glob`, `grep`, `sh`, `state_*`, `artifact_write`, `list_tools`) and `SessionState` KV store with delta tracking.
 - `src/prelude.hpp`: embedded `<cm_prelude.hpp>` header compiled into cells, providing NDJSON RPC over `CM_SOCK` plus `cm::parallel(...)` and `cm::show(...)`.
 - `src/runner.hpp`: content-addressed build cache (`ftl::sha256_hex`, bypassed for `--wall` and possible preprocessor directives in user code or shared definitions), cell wrapping with C++23-aware `main()` detection, FTLC `--diagnostics-format=json` parsing with source-section line mapping and fixits, `--diff-opt`, `poll()`-based cancellable `LoopbackServer`, and strict rendered output budget.
-- `src/daemon.hpp`: Unix-socket NDJSON daemon (`serve`, `eval`, `def`, `reset`, `status`, `stop`).
+- `src/daemon.hpp`: Unix-socket NDJSON daemon (`serve`, `eval`, `check`, `def`, `reset`, `status`, `stop`). Keep `check` as a distinct wire command so older daemons reject it without executing code.
 - `src/mcp.hpp`: MCP stdio JSON-RPC 2.0 server (`ftlc_eval`, `ftlc_def`, `ftlc_reset`, `ftlc_status`). Omits redundant `structuredContent` unless `--mcp-structured` is passed.
 - `src/main.cpp`: CLI entry point.
 
@@ -19,8 +19,9 @@ Fast C++23 Code Mode runtime powered by FTLC (`ftlc`), dogfooded as a single zer
 
 ```sh
 ./build.sh
-python3 tests/test_e2e.py
-python3 bench/bench.py
+bash tests/test_install.sh
+uv run --no-project python tests/test_e2e.py
+uv run --no-project python bench/bench.py
 ```
 
 ## Agent Traps (FTLC Constraints)
@@ -28,5 +29,5 @@ python3 bench/bench.py
 1. No prebuilt libraries (`.o`, `.a`, `.so`, `-lz`, `-lssl`): compile sources directly or use stdlib/FTLC runtime headers.
 2. No `dlopen` or shared libraries: cross-cell persistence uses host `cm::state_put/get/del` and `ftlc_def` shared headers.
 3. No `std::wregex`, OpenMP, or `-fsanitize=address`. `-Wall` and `-fsanitize=undefined` work.
-4. Keep `ftlc --fix` in mind: FTLC only rewrites source files passed on its command line, not `#include`d headers.
+4. Present structured fix suggestions for review. Avoid `ftlc --fix` because it can change workspace headers.
 5. `build.sh` compiles with `-O3 -Wall` and must finish with zero warnings.

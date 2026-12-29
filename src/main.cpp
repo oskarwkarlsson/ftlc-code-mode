@@ -23,6 +23,7 @@ void print_usage() {
         "  ftlc-code-mode mcp [options]              Start MCP stdio server\n"
         "  ftlc-code-mode serve [options]            Start Unix-socket daemon\n"
         "  ftlc-code-mode eval [options] [code|-]    Evaluate C++23 code (uses daemon if running)\n"
+        "  ftlc-code-mode check [options] [code|-]   Compile and link without running the cell\n"
         "  ftlc-code-mode def [options] [code|-]     Set/append session defs on daemon\n"
         "  ftlc-code-mode reset [options]            Reset session state/defs\n"
         "  ftlc-code-mode status [options]           Show daemon/engine status\n"
@@ -41,7 +42,7 @@ void print_usage() {
         "      --no-shell              Disable cm::sh()\n"
         "      --no-cache              Disable build cache\n"
         "      --diff-opt              Compare -O0 and -O<opt> runs\n"
-        "      --wall                  Enable -Wall\n"
+        "      --wall                  Enable -Wall and -Wperf\n"
         "      --ubsan                 Enable -fsanitize=undefined\n"
         "      --reset                 Reset session before eval\n"
         "      --replace               Replace (not append) defs in 'def'\n"
@@ -247,7 +248,7 @@ int main(int argc, char** argv) {
         std::puts(json_out ? cm::json::dump(resp).c_str() : "defs updated");
         return resp.bool_or("ok") ? 0 : 1;
     }
-    if (sub == "eval") {
+    if (sub == "eval" || sub == "check") {
         std::string code;
         std::string err;
         if (!code_file.empty()) {
@@ -264,7 +265,7 @@ int main(int argc, char** argv) {
         }
 
         cm::json::Value req = cm::json::Value::object();
-        req.set("cmd", "eval");
+        req.set("cmd", sub == "check" ? "check" : "eval");
         req.set("code", code);
         req.set("session", session);
         if (!opt_override.empty()) req.set("opt", opt_override);
@@ -287,6 +288,7 @@ int main(int argc, char** argv) {
             cm::EvalEngine engine(cfg);
             cm::EvalRequest er;
             er.code = code;
+            er.check = sub == "check";
             er.session = session;
             er.opt = cfg.default_opt;
             er.timeout_ms = cfg.timeout_ms;

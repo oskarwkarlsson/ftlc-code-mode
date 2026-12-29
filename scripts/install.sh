@@ -9,6 +9,7 @@ FTLC Code Mode · Linux x86-64
   ftlc-update                Build and install Code Mode from GitHub main
   ftlc-update --check        Show local and upstream versions without installing
   ftlc-update --compiler     Also download the latest FTLC compiler and rebuild
+  ftlc-update --rollback     Restore the previous runtime and bundled compiler
   ftlc-update --no-skill     Leave agent skills untouched for this run
   ftlc-update --source DIR   Build from a trusted checkout instead of GitHub
   ftlc-update --help         Print this guide
@@ -73,11 +74,21 @@ install_skill() {
     printf 'Shared skill ready at %s\n' "$base"
 }
 
+smoke_test() {
+    local host=$1 compiler=$2 result
+    # Never reach a running daemon or reuse a cached executable.
+    result=$(HOME="$stage" "$host" eval --workspace "$stage" --socket "$stage/probe.sock" \
+        --cache-dir "$stage/test-cache" --no-cache --no-shell --ftlc "$compiler" \
+        'std::printf("%d\n", 6 * 7);') || fail 'Test cell failed. Installation unchanged.'
+    [[ $result == 42$'\n'* ]] || fail 'Unexpected test cell result. Installation unchanged.'
+}
+
 main() {
     local repo=https://github.com/oskarwkarlsson/ftlc-code-mode.git
     local releases=https://github.com/rysana-os/ftlc/releases
     local dest="$HOME/.local/bin" source_dir='' check=false upgrade=false skill=true
     local compiler='' current=missing latest revision installed=unknown tool expected actual
+    local rollback=false previous
     if [[ $0 == */ftlc-update || $0 == ftlc-update ]]; then
         dest=$(dirname "$(realpath "$0")")
     fi
@@ -87,6 +98,7 @@ main() {
             -h|--help) usage; return ;;
             --check) check=true ;;
             --compiler) upgrade=true ;;
+            --rollback) rollback=true ;;
             --no-skill) skill=false ;;
             --source) [[ -n ${2:-} ]] || fail 'Pass a checkout directory after --source.'
                       source_dir=$2; shift ;;
@@ -99,6 +111,10 @@ main() {
         command -v "$tool" >/dev/null || fail "Install $tool first."
     done
     dest=$(realpath -m -- "$dest")
+    previous=$dest/.ftlc-code-mode.previous
+    if $rollback && { $check || $upgrade || [[ -n $source_dir ]]; }; then
+        fail 'Use --rollback by itself.'
+    fi
     if [[ -n ${FTLC_BIN:-} ]]; then
         compiler=$(command -v -- "$FTLC_BIN") || fail 'FTLC_BIN is not executable.'
     elif [[ -x $dest/ftlc ]]; then
@@ -108,7 +124,7 @@ main() {
     else
         compiler=$(command -v ftlc || true)
     fi
-    if [[ -n $compiler ]]; then
+    if [[ -n $compiler ]] && ! $rollback; then
         compiler=$(realpath -- "$compiler")
         current=$("$compiler" --version) || fail "Cannot run $compiler."
     fi
@@ -134,6 +150,28 @@ main() {
     done
     stage=$(mktemp -d "$dest/.ftlc-install.XXXXXXXX")
     trap 'rm -r -- "$stage"' EXIT
+    [[ ! -L $previous ]] || fail 'Refusing a symlinked backup directory.'
+    if $rollback; then
+        [[ -f $previous/checksums ]] || fail 'No previous installation saved.'
+        local -a restore=(ftlc-code-mode .ftlc-code-mode.rev)
+        if [[ -f $previous/ftlc ]]; then
+            [[ ! -L $dest/ftlc && ( -z $compiler || $compiler == "$dest/ftlc" ) ]] ||
+                fail 'Cannot roll back over an external compiler.'
+            restore+=(ftlc)
+            compiler=$stage/ftlc
+        fi
+        for tool in "${restore[@]}"; do
+            cp -p -- "$previous/$tool" "$stage/$tool"
+        done
+        (cd "$stage" && sha256sum "${restore[@]}") | cmp -s - "$previous/checksums" ||
+            fail 'Backup checksum mismatch. Installation unchanged.'
+        smoke_test "$stage/ftlc-code-mode" "$compiler"
+        for tool in "${restore[@]}"; do
+            mv -fT -- "$stage/$tool" "$dest/$tool"
+        done
+        printf 'Restored previous runtime. Save session data and restart your servers.\n'
+        return
+    fi
     if [[ -z $source_dir ]]; then
         printf 'Fetching Code Mode from GitHub main…\n'
         source_dir=$stage/source
@@ -164,12 +202,39 @@ main() {
     fi
     printf 'Building Code Mode %.12s with %s\n' "$revision" "$current"
     FTLC="$compiler" bash "$source_dir/build.sh" "$stage/ftlc-code-mode"
-    "$stage/ftlc-code-mode" --help >/dev/null
+    smoke_test "$stage/ftlc-code-mode" "$compiler"
     install -m 755 "$source_dir/scripts/install.sh" "$stage/ftlc-update"
+    printf '%s\n' "$revision" | tee "$stage/.ftlc-code-mode.rev" >/dev/null
+    if [[ -x $dest/ftlc-code-mode && -f $dest/.ftlc-code-mode.rev ]] &&
+       { ! cmp -s "$dest/ftlc-code-mode" "$stage/ftlc-code-mode" ||
+         ! cmp -s "$dest/.ftlc-code-mode.rev" "$stage/.ftlc-code-mode.rev" ||
+         { [[ $compiler == "$stage/ftlc" ]] && ! cmp -s "$dest/ftlc" "$stage/ftlc"; }; }; then
+        local -a save=(ftlc-code-mode .ftlc-code-mode.rev)
+        if [[ -f $dest/ftlc && ! -L $dest/ftlc && ( $compiler == "$dest/ftlc" || $compiler == "$stage/ftlc" ) ]]; then
+            save+=(ftlc)
+        fi
+        mkdir "$stage/save"
+        for tool in "${save[@]}"; do
+            cp -p -- "$dest/$tool" "$stage/save/$tool"
+        done
+        (cd "$stage/save" && sha256sum "${save[@]}") | tee "$stage/save/checksums" >/dev/null
+        if [[ -d $previous ]]; then
+            [[ -f $previous/checksums ]] || fail 'Unrecognized backup directory.'
+            for tool in "$previous"/* "$previous"/.[!.]* "$previous"/..?*; do
+                [[ -e $tool || -L $tool ]] || continue
+                [[ -f $tool && ! -L $tool ]] || fail 'Unexpected file in backup directory.'
+                case "$(basename "$tool")" in
+                    ftlc|ftlc-code-mode|.ftlc-code-mode.rev|checksums) ;;
+                    *) fail 'Unexpected file in backup directory.' ;;
+                esac
+            done
+            mv -T -- "$previous" "$stage/retired"
+        fi
+        mv -T -- "$stage/save" "$previous"
+    fi
     if $skill; then
         install_skill "$source_dir"
     fi
-    printf '%s\n' "$revision" | tee "$stage/.ftlc-code-mode.rev" >/dev/null
     if [[ $compiler == "$stage/ftlc" ]]; then
         mv -fT -- "$compiler" "$dest/ftlc"
     fi

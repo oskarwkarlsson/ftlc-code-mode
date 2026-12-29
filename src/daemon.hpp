@@ -266,13 +266,14 @@ inline int serve(const Config& cfg) {
             resp.set("error", "invalid JSON: " + err);
         } else {
             std::string_view cmd = req.str_or("cmd");
-            if (cmd == "eval") {
+            if (cmd == "eval" || cmd == "check") {
                 const auto* cv = req.get("code");
                 if (!cv || !cv->is_string()) {
                     resp.set("ok", false);
                     resp.set("error", "missing string 'code'");
                 } else {
                     EvalRequest er;
+                    er.check = cmd == "check";
                     er.code = cv->s;
                     er.session = std::string(req.str_or("session", "default"));
                     er.opt = std::string(req.str_or("opt"));

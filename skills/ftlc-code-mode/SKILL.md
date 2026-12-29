@@ -29,6 +29,12 @@ For the CLI, run from the intended workspace and adjust the binary path if insta
 ./build/ftlc-code-mode eval --workspace . --max-output-bytes 2048 'auto hits = cm::grep_json("struct SearchInfo", "src", "*.hpp", 10); std::puts(hits.c_str());'
 ```
 
+## Check without running
+
+Use `ftlc-code-mode check --wall 'cm::write("report.txt", "ready");'` to compile and link a cell before authorizing its execution. It does not write the report. For MCP, **verify that the live `ftlc_eval` schema includes `check`** before using `"check": true`. Older servers may ignore the field and execute the cell. Avoid `reset` and `diff_opt` during checks.
+
+Use `wall` for performance warnings. Read the diagnostic notes, help and fix locations before changing source. On an authorized run, `ubsan` reports can make the evaluation fail even when the process exits zero. Inspect `ubsan_errors` and stderr. Use `diff_opt` separately.
+
 ## Interpret results
 
 - Check stderr for incomplete searches. Passing a `cm::SearchInfo*` suppresses that warning, so check `truncated()` after each call. Raise the match limit for `more_matches`, narrow the search root for `walk_limited`, and inspect `first_skipped` for skipped inputs. Walks exclude ignored directories and symlinks. Grep skips binary files and caps line previews.

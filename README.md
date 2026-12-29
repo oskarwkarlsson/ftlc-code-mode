@@ -4,7 +4,7 @@
 
 # ftlc-code-mode
 
-A **C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/ftlc)**. Agents can batch workspace operations and native computation in a single cell. The runtime is a static binary (~648 KiB) and uses the FTLC compiler to build cells.
+A **C++23 Code Mode runtime powered by [FTLC](https://github.com/rysana-os/ftlc)**. Agents can batch workspace operations and native computation in a single cell. The runtime is a static binary and uses the FTLC compiler to build cells.
 
 [Install](#install-and-update) · [Update](#update-code-mode-and-ftlc) · [Agent skill](#companion-skill-for-coding-agents) · [MCP setup](#use-as-an-mcp-server)
 
@@ -54,6 +54,7 @@ Tested with [FTLC 0.5.4](https://github.com/rysana-os/ftlc/releases/tag/0.5.4) o
 ftlc-update --check      # Compare versions without installing
 ftlc-update              # Rebuild Code Mode, keeping the compiler
 ftlc-update --compiler   # Upgrade the local compiler and rebuild Code Mode
+ftlc-update --rollback   # Restore the previous runtime and bundled compiler
 ftlc-update --no-skill   # Leave agent skills untouched on this run
 ftlc-update --source .   # Rebuild from the current trusted checkout
 ftlc-update --help       # Show all options
@@ -61,7 +62,7 @@ ftlc-update --help       # Show all options
 
 For a custom directory or a trusted local checkout, run `INSTALL_DIR="$HOME/tools/bin" bash scripts/install.sh --source .` and add that directory to `PATH`. The helper remembers its directory. If you manage FTLC elsewhere, keep `FTLC_BIN` set to its absolute path for both installation and execution, and update that compiler separately.
 
-A failed download, checksum or build leaves the existing installation in place. To roll back Code Mode, rerun the local command from a trusted earlier checkout containing the installer.
+Before replacing the binaries, the installer compiles and runs a test cell with the candidate host and compiler. A failed download, build, checksum or test leaves the installed binaries unchanged. The updater keeps one previous runtime and its revision in `.ftlc-code-mode.previous` beside the executable, including the compiler when managed locally. Rollback verifies the backup and runs the same test offline. It leaves the updater, companion skill and externally managed compilers in place.
 
 ### Companion skill for coding agents
 
@@ -95,10 +96,24 @@ Produces `build/ftlc-code-mode` (static executable).
 ```
 
 MCP tools exposed:
-- `ftlc_eval` — compile & run a C++23 snippet (or full `main()`), with optional `session`, `opt`, `timeout_ms`, `max_output_bytes`, `diff_opt`, `wall`, `ubsan`, `reset`, `cache`.
+- `ftlc_eval` — compile and optionally run a C++23 snippet (or full `main()`), with optional `check`, `session`, `opt`, `timeout_ms`, `max_output_bytes`, `diff_opt`, `wall`, `ubsan`, `reset`, `cache`.
 - `ftlc_def` — register/append shared C++23 structs, helpers, or `#include`s compiled into subsequent cells.
 - `ftlc_reset` — clear session KV state and defs.
 - `ftlc_status` — inspect FTLC version, workspace, cache dir, and session summary.
+
+### Check a cell before running it
+
+```sh
+ftlc-code-mode check --wall 'cm::write("report.txt", "ready");'
+ftlc-code-mode check --json 'std::map<int, int> counts;'
+```
+
+The first command compiles and links without writing the report. The second intentionally omits `<map>` to demonstrate the include suggestion. A successful check can populate the cache for a subsequent `eval`. Checks reject `--reset` and `--diff-opt`. Compilation still reads source and headers, so use trusted inputs.
+
+For MCP, confirm the server advertises `check` in the `ftlc_eval` schema before sending `{"code":"cm::write(\"report.txt\", \"ready\");","check":true}`. **Older MCP servers can ignore unknown fields and execute the cell.** Restart them after upgrading.
+
+- `--wall` enables `-Wall` and `-Wperf`. Diagnostic JSON includes warning flags, help, notes and the compiler's `fixits` when available. `fixit` retains the first suggestion for older clients. Suggestions are never applied automatically.
+- `eval --ubsan` runs the instrumented cell. Recognized runtime reports in captured stderr set `ok=false` and increment `ubsan_errors` even if the program exits zero. `exit_code` preserves the program's exit status. Run `--diff-opt` separately.
 
 ### Use as a CLI Daemon
 
@@ -150,7 +165,7 @@ std::printf("%s\n", hits.c_str());
 
 ### Cache and output limits
 
-FTLC does not report header dependencies. The runtime recompiles cells when their source or shared definitions contain a preprocessor marker such as `#` or the literal assembly directive `.incbin`. This conservative check also catches markers in comments and strings. The bundled prelude is part of the cache key. Each prelude version has its own source directory so upgrades can coexist with running daemons.
+The host checks compiler identity before each evaluation and status request. Replacing the compiler refreshes the version and cache key. FTLC dependency files can miss absent optional headers and embedded assets, so cells with preprocessor markers or `.incbin` in their source or shared definitions still recompile. This conservative check also catches markers in comments and strings. Each prelude version has its own source directory and cache key.
 
 Cell stdout and stderr are captured up to 16 MiB each. Oversized responses preserve previews and spill to a shared artifact store limited to 64 files and 16 MiB total. The host protects files created with `cm::artifact_write` during that evaluation. A write that would exceed either limit within one evaluation throws an exception. Stderr gets priority over stdout for the remaining space. Later evaluations can evict older files. Large diagnostic reports spill as JSON Lines, with complete diagnostics and an omission count shown when space permits.
 
@@ -165,6 +180,8 @@ uv run --no-project python bench/bench.py
 ```
 
 ## Security Model
+
+The Linux host builds with `-fhardened` and uses static PIE when the compiler supports it. These flags apply to the host only.
 
 - Workspace confinement applies **only to the `cm::*` loopback file tools** (`read`, `write`, `edit`, `patch_lines`, `glob`, `grep_json`) and `cm::sh()` `cwd` (artifact reads are also allowed inside the runtime artifact dir).
 - **Compiled C++23 cells run natively as the local user with NO OS sandbox** (even with `--no-shell`), and `cm::sh()` runs `/bin/sh -c` without an OS sandbox. Run inside a container/VM/sandbox wrapper if executing untrusted code.
