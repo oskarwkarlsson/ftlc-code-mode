@@ -46,7 +46,7 @@ void print_usage() {
         "      --ubsan                 Enable -fsanitize=undefined\n"
         "      --reset                 Reset session before eval\n"
         "      --replace               Replace (not append) defs in 'def'\n"
-        "  -f, --file <path>           Read code from file (for eval/def)\n"
+        "  -f, --file <path>           Read code from file (for eval/check/def)\n"
         "      --json                  Print raw JSON output\n"
         "      --mcp-structured        Also emit structuredContent in MCP responses\n",
         stdout);

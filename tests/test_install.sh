@@ -2,15 +2,16 @@
 # Offline installer regression checks. Uses the real compiler, never a user's install.
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." >/dev/null && pwd)
 scratch=$(mktemp -d)
-trap 'rm -r -- "$scratch"' EXIT
+short_rt=$(mktemp -d /tmp/ftlc-inst-rt.XXXXXXXX)
+trap 'chmod -R u+w -- "$scratch" "$short_rt" 2>/dev/null || true; rm -rf -- "$scratch" "$short_rt"' EXIT
 compiler=${FTLC_BIN:-$(command -v ftlc || true)}
 if [[ ! -x $compiler ]]; then
     echo 'SKIP: set FTLC_BIN or put ftlc on PATH.'
     exit 0
 fi
-export FTLC_BIN="$compiler" HOME="$scratch/home"
+export FTLC_BIN="$compiler" HOME="$scratch/home" XDG_RUNTIME_DIR="$short_rt" XDG_CACHE_HOME="$scratch/xdg-cache"
 dest="$scratch/custom bin"
 unset INSTALL_DIR
 INSTALL_DIR="$dest" bash "$root/scripts/install.sh" --source "$root" --no-skill
@@ -25,7 +26,7 @@ done
 "$dest/ftlc-update" --help | grep -q -- '--compiler'
 "$dest/ftlc-update" --source "$root"
 [[ ! -e $HOME/.local/bin/ftlc-code-mode ]]
-result=$("$dest/ftlc-code-mode" eval --workspace "$scratch" --socket "$scratch/no-daemon" \
+result=$("$dest/ftlc-code-mode" eval --workspace "$scratch" --socket "$short_rt/no-daemon" \
     --no-shell 'std::printf("%d\n", 6 * 7);')
 [[ $result == 42* ]]
 
@@ -158,12 +159,24 @@ make_bundled_compiler "$scratch/comp-c" "9.0.3" "test-C"
 rb_dest="$scratch/rb-bin"
 rb_home="$scratch/rb-home"
 mkdir -p "$rb_home"
-# Strip every directory containing an ftlc binary from PATH so install.sh manages a bundled compiler in rb_dest.
+# Hide any ftlc binary on PATH without losing system utilities even if ftlc lives in /usr/bin.
 clean_path=''
+shadow_idx=0
 IFS=: read -ra path_parts <<< "$PATH"
 for p in "${path_parts[@]}"; do
-    [[ -n $p && ! -x $p/ftlc ]] || continue
-    clean_path="${clean_path:+$clean_path:}$p"
+    [[ -n $p ]] || continue
+    if [[ -f $p/ftlc && -x $p/ftlc ]]; then
+        shadow="$scratch/no-ftlc-$((++shadow_idx))"
+        mkdir -p "$shadow"
+        for bin in "$p"/*; do
+            [[ -e $bin || -L $bin ]] || continue
+            [[ ${bin##*/} == ftlc ]] && continue
+            ln -s -- "$bin" "$shadow/${bin##*/}"
+        done
+        clean_path="${clean_path:+$clean_path:}$shadow"
+    else
+        clean_path="${clean_path:+$clean_path:}$p"
+    fi
 done
 
 # Install A with bundled compiler A.
@@ -233,8 +246,12 @@ fi
 [[ $(cd "$rb_dest" && sha256sum ftlc-code-mode ftlc-update .ftlc-code-mode.rev ftlc) == "$live_b" ]]
 [[ $(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc checksums) == "$prev_a" ]]
 
-# 3) Late failure during install_skill (after binary moves and backup rotation) must recover B and A.
-chmod 555 "$rb_home/.agent/skills/ftlc-code-mode"
+# 3) Late failure inside install_skill AFTER SKILL.md and skill.sha256 were updated
+# (blocked by a regular file at ~/.claude/skills, which fails even as root) must recover
+# live B, backup A, and B's original SKILL.md + skill.sha256 with no leftover temp files.
+skill_b_sum=$(sha256sum "$rb_home/.agent/skills/ftlc-code-mode/SKILL.md" "$rb_home/.local/state/ftlc-code-mode/skill.sha256")
+rm -rf -- "$rb_home/.claude/skills"
+printf 'blocker\n' > "$rb_home/.claude/skills"
 late_rc=0
 (
     unset FTLC_BIN
@@ -242,36 +259,49 @@ late_rc=0
         FAKE_FTLC_VER=9.0.3 FAKE_FTLC_FILE="$scratch/comp-c" \
         "$rb_dest/ftlc-update" --compiler --source "$scratch/src-c-full"
 ) || late_rc=$?
-chmod 755 "$rb_home/.agent/skills/ftlc-code-mode"
+rm -f -- "$rb_home/.claude/skills"
+mkdir -p -- "$rb_home/.claude/skills"
 if [[ $late_rc -eq 0 ]]; then
     echo 'Late skill-install failure unexpectedly succeeded' >&2
     exit 1
 fi
 [[ $(cd "$rb_dest" && sha256sum ftlc-code-mode ftlc-update .ftlc-code-mode.rev ftlc) == "$live_b" ]]
 [[ $(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc checksums) == "$prev_a" ]]
+[[ $(sha256sum "$rb_home/.agent/skills/ftlc-code-mode/SKILL.md" "$rb_home/.local/state/ftlc-code-mode/skill.sha256") == "$skill_b_sum" ]]
+[[ -z $(find "$rb_home/.agent/skills/ftlc-code-mode" "$rb_home/.local/state/ftlc-code-mode" -name '.*.*' -print -quit) ]]
 
-# 4) Rollback over an external compiler must be rejected when backup includes a bundled compiler.
+# 4) Rollback over an external compiler must be rejected when backup includes a bundled compiler,
+# and a failed mv during rollback must recover live B and preserve backup A.
 if (
     HOME="$rb_home" FTLC_BIN="$compiler" "$rb_dest/ftlc-update" --rollback
 ); then
     echo 'Rollback over external compiler unexpectedly succeeded' >&2
     exit 1
 fi
-
-# 5) Actual rollback restores host A and bundled compiler A cleanly.
-(
+if (
     unset FTLC_BIN
-    HOME="$rb_home" PATH="$clean_path" "$rb_dest/ftlc-update" --rollback
+    HOME="$rb_home" PATH="$fail_mv_bin:$clean_path" "$rb_dest/ftlc-update" --rollback
+); then
+    echo 'Failed-mv rollback unexpectedly succeeded' >&2
+    exit 1
+fi
+[[ $(cd "$rb_dest" && sha256sum ftlc-code-mode ftlc-update .ftlc-code-mode.rev ftlc) == "$live_b" ]]
+[[ $(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc checksums) == "$prev_a" ]]
+
+# 5) Actual rollback restores host A and bundled compiler A cleanly even with non-canonical FTLC_BIN.
+(
+    HOME="$rb_home" PATH="$clean_path" FTLC_BIN="$rb_dest/./ftlc" "$rb_dest/ftlc-update" --rollback
 )
 [[ $(cd "$rb_dest" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc) == "$sum_a" ]]
 "$rb_dest/ftlc-code-mode" --help | grep -q 'BUILD_A_MARKER'
 [[ $("$rb_dest/ftlc" --version) == 'ftlc 9.0.1 (test-A)' ]]
-rb_res=$("$rb_dest/ftlc-code-mode" eval --workspace "$scratch" --socket "$scratch/rb-no-daemon" \
+rb_res=$("$rb_dest/ftlc-code-mode" eval --workspace "$scratch" --socket "$short_rt/rb-no-daemon" \
     --no-shell --ftlc "$rb_dest/ftlc" 'std::printf("%d\n", 6 * 7);')
 [[ $rb_res == 42* ]]
 [[ -z $(find "$rb_dest" -name '.ftlc-install.*' -print -quit) ]]
 
-# bd-lll.3: Install, update, and rollback succeed with INSTALL_DIR > 80 bytes and leave no src-* dirs.
+# bd-lll.3: Install, update, and rollback succeed with INSTALL_DIR > 80 bytes, long TMPDIR,
+# and relative FTLC_BIN during rollback, leaving no src-* dirs behind.
 long_dest="$scratch/very-long-install-path-segment-one/very-long-install-path-segment-two/very-long-bin-dir"
 (( ${#long_dest} > 90 ))
 long_rt="$scratch/long-xdg-rt"
@@ -288,9 +318,11 @@ printf 'long-rev-A\n' > "$long_dest/.ftlc-code-mode.rev"
         "$long_dest/ftlc-update" --source "$scratch/src-b" --no-skill
 )
 "$long_dest/ftlc-code-mode" --help | grep -q 'BUILD_B_MARKER'
+ln -s "$compiler" "$scratch/rel-ftlc"
 (
+    cd "$scratch"
     XDG_RUNTIME_DIR="$long_rt" XDG_CACHE_HOME="$long_cache" TMPDIR="$long_tmp" \
-        "$long_dest/ftlc-update" --rollback
+        FTLC_BIN="./rel-ftlc" "$long_dest/ftlc-update" --rollback
 )
 "$long_dest/ftlc-code-mode" --help | grep -q 'BUILD_A_MARKER'
 [[ -z $(find "$long_rt" "$long_cache" "$long_tmp" "$long_dest" -name 'src-*' -print -quit) ]]

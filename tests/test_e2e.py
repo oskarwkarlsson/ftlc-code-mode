@@ -246,6 +246,21 @@ def test_daemon_state_and_defs(ws, cache, sock):
                             ws, cache, sock=sock)
         assert rc1 == 0 and d1["state_set"] == ["sq"], d1
 
+        # check --reset against a live daemon must fail without clearing state or defs.
+        r_chk_rst = run_cli(["check", "--reset", "--json", "return square(2);"], ws, cache, sock=sock)
+        assert r_chk_rst.returncode != 0 and not json.loads(r_chk_rst.stdout)["ok"], r_chk_rst.stdout
+        rc_keep, d_keep = eval_json('std::printf("%d:%s\\n", square(3), cm::state_get("sq").value_or("NONE").c_str());',
+                                    ws, cache, sock=sock)
+        assert rc_keep == 0 and d_keep["stdout"].strip() == "9:81", d_keep
+
+        # Direct socket eval carrying a "check" field is rejected as defense in depth.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_s:
+            raw_s.connect(str(sock))
+            raw_s.sendall(b'{"cmd":"eval","check":true,"code":"cm::write(\\"bad_raw\\",\\"x\\");"}\n')
+            raw_resp = json.loads(raw_s.recv(4096).decode().strip())
+        assert raw_resp["ok"] is False and "check" in raw_resp["error"], raw_resp
+        assert not (ws / "bad_raw").exists()
+
         # Cell 2 reads state (no delta!)
         rc2, d2 = eval_json('std::printf("val=%s\\n", cm::state_get("sq").value_or("NONE").c_str());',
                             ws, cache, sock=sock)
@@ -328,12 +343,18 @@ def test_mcp_stdio(ws, cache):
     calls = [
         {"jsonrpc": "2.0", "id": i, "method": "tools/call",
          "params": {"name": "ftlc_eval", "arguments": args}}
-        for i, args in enumerate([probe, dict(probe, check="yes"), dict(probe, check=None), dict(probe, diff_opt=True)], 1)
+        for i, args in enumerate([
+            probe,
+            dict(probe, check="yes"),
+            dict(probe, check=None),
+            dict(probe, diff_opt=True),
+            {"code": "return 0;", "ubsan": True, "diff_opt": True},
+        ], 1)
     ]
-    checked, invalid, null_check, conflict = run_mcp(["--mcp-structured"], calls)
+    checked, invalid, null_check, conflict, ubsan_conflict = run_mcp(["--mcp-structured"], calls)
     assert checked["result"]["structuredContent"]["check"]
     assert invalid["error"]["code"] == -32602 and null_check["error"]["code"] == -32602
-    assert conflict["result"]["isError"]
+    assert conflict["result"]["isError"] and ubsan_conflict["result"]["isError"]
     assert not (ws / "unexpected").exists()
     print("  [ok] MCP stdio (no duplicate structuredContent by default, opt-in works)")
 
@@ -735,6 +756,14 @@ def test_diagnostic_retention(ws, cache):
     r_nt_txt = run_cli(["check", "--max-output-bytes", "1024", note_and_typo], ws, cache)
     assert r_nt_txt.returncode != 0 and len(r_nt_txt.stdout.encode()) <= 1024, len(r_nt_txt.stdout.encode())
     assert "alpha_value" in r_nt_txt.stdout, r_nt_txt.stdout
+
+    # Verify strict budget compliance at 256 bytes even with bulky notes/typo and invalid UTF-8 bytes.
+    r_256 = run_cli(["check", "--max-output-bytes", "256", note_and_typo], ws, cache)
+    assert r_256.returncode != 0 and len(r_256.stdout.encode()) <= 256 and r_256.stdout.endswith("]\n"), r_256.stdout
+    bad_utf8_hdr = ws / "bad_utf8.hpp"
+    bad_utf8_hdr.write_bytes(b'static_assert(false, "' + b'\xff' * 300 + b'");\n')
+    r_u8 = run_cli(["check", "--max-output-bytes", "256", f'#include "{bad_utf8_hdr}"\nint x=1;'], ws, cache)
+    assert r_u8.returncode != 0 and len(r_u8.stdout.encode()) <= 256 and r_u8.stdout.endswith("]\n"), r_u8.stdout
     print("  [ok] complete fixits, diagnostic count and header locations")
 
 
@@ -1117,6 +1146,50 @@ def test_ubsan_stderr_handling(ws, cache):
         ws, cache, extra=["--ubsan"],
     )
     assert rc != 0 and not d["ok"] and d["ubsan_errors"] == 1 and "virtual.cpp:42:" in d["stderr"], d
+
+    # 7. #line inside an included header + ANSI escape + non-whitespace prefix + GCC linemarker.
+    gen_hdr = ws / "gen_ub.hpp"
+    gen_hdr.write_text('# 77 "spec.y"\ninline int gbad(int i){int a[2]={};return a[i];}\n')
+    rc, d = eval_json(
+        f'#include "{gen_hdr}"\n'
+        'std::fputs("\\x1b[31mSTEP1", stderr); std::fflush(stderr);\n'
+        'volatile int i = 3; std::printf("%d\\n", gbad(i));',
+        ws, cache, extra=["--ubsan"],
+    )
+    assert rc != 0 and not d["ok"] and d["ubsan_errors"] == 1, d
+    assert "STEP1spec.y:77:" in d["stderr"], d
+
+    # 8. Multiple dropped UBSan reports beyond 16 MiB.
+    multi_drop = (
+        'std::string chunk(8192, \'m\'); chunk.back() = \'\\n\';\n'
+        'for (int n = 0; n < 2050; ++n) std::fwrite(chunk.data(), 1, chunk.size(), stderr);\n'
+        'std::fflush(stderr);\n'
+        'int a[2] = {}; volatile int i = 3; int x = a[i];\n'
+        'volatile int z = 0; int y = (i == 99) ? 0 : (1 / z);\n'
+        'std::printf("%d\\n", x + y);'
+    )
+    rc, d = eval_json(multi_drop, ws, cache, extra=["--ubsan"])
+    assert rc != 0 and not d["ok"] and d["ubsan_errors"] == 2 and d.get("stderr_dropped_bytes", 0) > 0, d
+    assert "2 report(s)" in d.get("error", "") and "cell:4:" in d["error"] and "cell:5:" in d["error"], d
+
+    # 9. check --ubsan warming the cache before eval --ubsan + multi-workspace shared cache isolation.
+    warm_ub = 'int a[2] = {};\nvolatile int i = 3;\nstd::printf("%d\\n", a[i]);'
+    r_chk_ub = run_cli(["check", "--ubsan", "--json", warm_ub], ws, cache)
+    d_chk_ub = json.loads(r_chk_ub.stdout)
+    assert r_chk_ub.returncode == 0 and d_chk_ub["ok"] and d_chk_ub["check"], d_chk_ub
+    rc_eval_ub, d_eval_ub = eval_json(warm_ub, ws, cache, extra=["--ubsan"])
+    assert rc_eval_ub != 0 and not d_eval_ub["ok"] and d_eval_ub["cache_hit"] is True and d_eval_ub["ubsan_errors"] == 1, d_eval_ub
+    assert "cell:3:" in d_eval_ub["stderr"], d_eval_ub
+
+    ws2 = ws.parent / "ws2"
+    ws2.mkdir(exist_ok=True)
+    rc_ws2, d_ws2 = eval_json(warm_ub, ws2, cache, extra=["--ubsan"])
+    assert rc_ws2 != 0 and not d_ws2["ok"] and d_ws2["cache_hit"] is False and d_ws2["ubsan_errors"] == 1, d_ws2
+    assert "cell:3:" in d_ws2["stderr"], d_ws2
+
+    # 10. --ubsan --diff-opt rejected cleanly on CLI.
+    rc_bad_combo, d_bad_combo = eval_json("return 0;", ws, cache, extra=["--ubsan", "--diff-opt"])
+    assert rc_bad_combo != 0 and not d_bad_combo["ok"] and "separately" in d_bad_combo.get("error", ""), d_bad_combo
     print("  [ok] UBSan overflow detection, false-positive filtering, same-line prefix & nonzero exit")
 
 

@@ -74,13 +74,14 @@ struct Diagnostic {
             auto inc = fixes[i].str_or("include");
             std::string text = inc.empty() ? std::string(fixes[i].str_or("text"))
                                            : "#include <" + std::string(inc) + ">";
-            out += "\n  fix: " + text;
+            if (!text.empty()) out += "\n  fix: " + text;
         }
         for (const auto& note : notes) {
             out += "\n  note: ";
             if (note.int_or("line") > 0) {
-                out += std::string(note.str_or("file")) + ":" + std::to_string(note.int_or("line"))
-                     + ":" + std::to_string(note.int_or("col")) + ": ";
+                auto nf = note.str_or("file");
+                out += nf.empty() ? "line " : std::string(nf) + ":";
+                out += std::to_string(note.int_or("line")) + ":" + std::to_string(note.int_or("col")) + ": ";
             }
             out += note.str_or("message");
         }
@@ -640,7 +641,6 @@ public:
     EvalResponse eval(const EvalRequest& req) {
         auto total_t0 = std::chrono::steady_clock::now();
         EvalResponse resp;
-        refresh_compiler();
         tools_.artifacts() = {};
         resp.text_limit = req.max_output_bytes >= 256 ? req.max_output_bytes : cfg_.max_output_bytes;
         resp.session = req.session.empty() ? "default" : req.session;
@@ -650,12 +650,15 @@ public:
         resp.check = req.check;
         if (req.check && (req.reset || req.diff_opt)) {
             resp.error = "check cannot be combined with reset or diff_opt";
+            finalize_total(resp, total_t0);
             return resp;
         }
         if (req.ubsan && req.diff_opt) {
             resp.error = "run ubsan separately from diff_opt to capture sanitizer reports";
+            finalize_total(resp, total_t0);
             return resp;
         }
+        refresh_compiler();
         SessionState& state = get_session(resp.session);
         if (req.reset) state.clear();
         (void)state.take_delta();  // clear stale deltas before this run
@@ -803,6 +806,7 @@ public:
                 if (cr.ok()) {
                     have_ubsan_deps = read_depfile(dep_path, ubsan_files);
                     collect_line_directive_files(src, ubsan_files);
+                    collect_header_line_directives(ubsan_files, src_path, source_dir_ + "/cm_prelude.hpp");
                 }
                 unlink(dep_path.c_str());
             }
@@ -1195,7 +1199,9 @@ private:
             }
             if (raw[i] == ':' && (i + 1 == raw.size() || raw[i + 1] == ' ' || raw[i + 1] == '\t' ||
                                   raw[i + 1] == '\r' || raw[i + 1] == '\n' ||
-                                  (raw[i + 1] == '\\' && i + 2 < raw.size() && raw[i + 2] == '\n'))) {
+                                  (raw[i + 1] == '\\' && i + 2 < raw.size() &&
+                                   (raw[i + 2] == '\n' ||
+                                    (raw[i + 2] == '\r' && i + 3 < raw.size() && raw[i + 3] == '\n'))))) {
                 ++i;
                 found_colon = true;
                 break;
@@ -1258,33 +1264,47 @@ private:
             std::string_view line = (nl == std::string_view::npos) ? src.substr(pos) : src.substr(pos, nl - pos);
             size_t i = 0;
             while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+            bool is_dir = false;
             if (i < line.size() && line[i] == '#') {
                 ++i;
+                is_dir = true;
+            } else if (i + 1 < line.size() && line[i] == '%' && line[i + 1] == ':') {
+                i += 2;
+                is_dir = true;
+            }
+            if (is_dir) {
                 while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+                bool matched_kind = false;
                 if (line.substr(i).starts_with("line")) {
                     i += 4;
                     if (i < line.size() && (line[i] == ' ' || line[i] == '\t')) {
+                        // Accept both numeric and macro-expanded #line arguments before "...".
                         while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-                        size_t dstart = i;
-                        while (i < line.size() && line[i] >= '0' && line[i] <= '9') ++i;
-                        if (i > dstart) {
-                            while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-                            if (i < line.size() && line[i] == '"') {
-                                ++i;
-                                std::string fname;
-                                while (i < line.size() && line[i] != '"') {
-                                    if (line[i] == '\\' && i + 1 < line.size()) {
-                                        fname.push_back(line[i + 1]);
-                                        i += 2;
-                                    } else {
-                                        fname.push_back(line[i++]);
-                                    }
-                                }
-                                if (i < line.size() && line[i] == '"' && !fname.empty()) {
-                                    out.push_back(std::move(fname));
-                                    added = true;
-                                }
+                        size_t tok_start = i;
+                        while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '"') ++i;
+                        matched_kind = (i > tok_start);
+                    }
+                } else if (i < line.size() && line[i] >= '0' && line[i] <= '9') {
+                    // GCC linemarker: # <line> "file" [flags]
+                    while (i < line.size() && line[i] >= '0' && line[i] <= '9') ++i;
+                    matched_kind = (i < line.size() && (line[i] == ' ' || line[i] == '\t'));
+                }
+                if (matched_kind) {
+                    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+                    if (i < line.size() && line[i] == '"') {
+                        ++i;
+                        std::string fname;
+                        while (i < line.size() && line[i] != '"') {
+                            if (line[i] == '\\' && i + 1 < line.size()) {
+                                fname.push_back(line[i + 1]);
+                                i += 2;
+                            } else {
+                                fname.push_back(line[i++]);
                             }
+                        }
+                        if (i < line.size() && line[i] == '"' && !fname.empty()) {
+                            out.push_back(std::move(fname));
+                            added = true;
                         }
                     }
                 }
@@ -1293,6 +1313,24 @@ private:
             pos = nl + 1;
         }
         if (added) sort_and_dedup_paths(out);
+    }
+
+    static void collect_header_line_directives(std::vector<std::string>& files,
+                                               const std::string& src_path,
+                                               const std::string& prelude_path) {
+        size_t initial = std::min<size_t>(files.size(), 64);
+        std::vector<std::string> extra;
+        for (size_t i = 0; i < initial; ++i) {
+            if (files[i] == src_path || files[i] == prelude_path) continue;
+            std::string body, err;
+            if (fs::read_file(files[i], body, err, 4 * 1024 * 1024)) {
+                collect_line_directive_files(body, extra);
+            }
+        }
+        if (!extra.empty()) {
+            for (auto& f : extra) files.push_back(std::move(f));
+            sort_and_dedup_paths(files);
+        }
     }
 
     static void sort_and_dedup_paths(std::vector<std::string>& out) {
@@ -1371,6 +1409,47 @@ private:
             return false;
         }
 
+        static bool is_known_ubsan_message(std::string_view msg) {
+            static constexpr std::string_view kPrefixes[] = {
+                "index ",
+                "signed integer overflow",
+                "division by zero",
+                "division of ",
+                "negation of ",
+                "shift exponent ",
+                "left shift of ",
+                "load of ",
+                "store to ",
+                "member access within ",
+                "reference binding to ",
+                "null pointer ",
+                "applying ",
+                "pointer index expression ",
+                "execution reached ",
+                "variable length array ",
+                "passing zero to ",
+                "call to function ",
+                "downcast of ",
+                "member call on ",
+                "constructor call on ",
+            };
+            for (auto p : kPrefixes) {
+                if (msg.starts_with(p)) return true;
+            }
+            return msg.contains(" is outside the range of representable values of type ");
+        }
+
+        static size_t fallback_path_start(std::string_view before_row) {
+            size_t st = before_row.size();
+            size_t floor = before_row.size() > 256 ? before_row.size() - 256 : 0;
+            while (st > floor) {
+                unsigned char c = static_cast<unsigned char>(before_row[st - 1]);
+                if (c <= 0x20 || c == 0x7F) break;
+                --st;
+            }
+            return st;
+        }
+
         bool find_next(std::string_view line, size_t from, Match& out) const {
             size_t pos = from;
             while (pos < line.size()) {
@@ -1378,7 +1457,8 @@ private:
                 if (msg == std::string_view::npos) return false;
                 pos = msg + kMarker.size();
                 if (msg == 0) continue;
-                if (!has_non_ws(line.substr(pos))) continue;
+                std::string_view rest = line.substr(pos);
+                if (!has_non_ws(rest)) continue;
                 size_t col = line.rfind(':', msg - 1);
                 if (col == std::string_view::npos || col == 0) continue;
                 size_t row = line.rfind(':', col - 1);
@@ -1399,18 +1479,23 @@ private:
                 }
                 for (const auto& f : extra_files) {
                     if (f.empty() || !before_row.ends_with(f)) continue;
-                    size_t st = before_row.size() - f.size();
-                    if (f.front() != '/' && st > 0) {
-                        unsigned char prev = static_cast<unsigned char>(before_row[st - 1]);
-                        if (std::isalnum(prev) || prev == '_' || prev == '.' || prev == '/' || prev == '-') {
-                            continue;
-                        }
-                    }
-                    out = {st, row, col, msg, ln, false};
+                    out = {before_row.size() - f.size(), row, col, msg, ln, false};
                     return true;
                 }
+                // Match embedded virtual stdlib/runtime headers like <vector> when paired with a UBSan message.
+                if (before_row.ends_with('>') && is_known_ubsan_message(rest)) {
+                    size_t floor = before_row.size() > 64 ? before_row.size() - 64 : 0;
+                    size_t lt = before_row.rfind('<');
+                    if (lt != std::string_view::npos && lt >= floor && lt + 1 < before_row.size() - 1) {
+                        std::string_view inner = before_row.substr(lt + 1, before_row.size() - lt - 2);
+                        if (!inner.contains(':') && !inner.contains('\n')) {
+                            out = {lt, row, col, msg, ln, false};
+                            return true;
+                        }
+                    }
+                }
                 if (!have_deps) {
-                    out = {0, row, col, msg, ln, false};
+                    out = {fallback_path_start(before_row), row, col, msg, ln, false};
                     return true;
                 }
             }
@@ -1513,7 +1598,12 @@ private:
                 ++dropped_count_;
                 if (dropped_preview_.size() < 2048) {
                     std::string formatted = fs::clean_terminal_output(matcher_.format_match(line, m));
-                    if (formatted.size() > 512) formatted.resize(512);
+                    json::repair_utf8(formatted);
+                    if (formatted.size() > 512) {
+                        size_t cut = 512;
+                        while (cut > 0 && (static_cast<unsigned char>(formatted[cut]) & 0xC0) == 0x80) --cut;
+                        formatted.resize(cut);
+                    }
                     if (!dropped_preview_.empty()) dropped_preview_.push_back('\n');
                     dropped_preview_ += formatted;
                 }
@@ -1643,23 +1733,31 @@ private:
                 return d.severity == "error" || d.severity == "fatal";
             });
 
-            // Prefer retaining primary messages and fixits across diagnostics before
-            // keeping bulky notes/help. Only truncate a single oversized message if needed.
+            // Fix path format once from worst-case label length so omission_note(n) is
+            // monotonic in n and final note size never exceeds the reserved budget.
+            std::string path_suffix;
+            if (!path.empty()) {
+                size_t max_label_len = std::max<size_t>(15, std::to_string(ds.size()).size() + 25);
+                if (max_label_len + path.size() + 64 <= diag_budget)
+                    path_suffix = " [" + path + "]";
+                else if (max_label_len + 90 <= diag_budget)
+                    path_suffix = " [" + path.substr(path.rfind('/') + 1) + "]";
+            }
             auto omission_note = [&](size_t n) {
                 Diagnostic note;
                 note.severity = "note";
                 if (n) note.message = std::to_string(n) + " more diagnostics omitted";
-                if (!path.empty()) {
+                if (!path_suffix.empty()) {
                     std::string label = note.message.empty() ? "full diagnostic" : note.message;
-                    if (label.size() + path.size() + 64 <= diag_budget)
-                        note.message = label + " [" + path + "]";
-                    else if (label.size() + 90 <= diag_budget)
-                        note.message = label + " [" + path.substr(path.rfind('/') + 1) + "]";
+                    note.message = label + path_suffix;
                 }
                 return note;
             };
-            const auto reserved_note = omission_note(ds.size());
-            size_t reserve = reserved_note.message.empty() ? 0 : reserved_note.render().size();
+            const auto reserved_max = omission_note(ds.size());
+            const auto reserved_zero = omission_note(0);
+            size_t reserve = std::max(
+                reserved_max.message.empty() ? size_t{0} : reserved_max.render().size(),
+                reserved_zero.message.empty() ? size_t{0} : reserved_zero.render().size());
             size_t room = diag_budget > reserve ? diag_budget - reserve : 0;
             size_t limit = std::min<size_t>(ds.size(), 25);
 
@@ -1738,6 +1836,7 @@ private:
                 }
                 auto try_truncate = [&](Diagnostic& d, size_t budget_here) -> bool {
                     std::string orig_msg = d.message;
+                    json::repair_utf8(orig_msg);
                     d.message = "[truncated]";
                     size_t overhead = d.render().size();
                     if (overhead > budget_here) {
@@ -1749,17 +1848,22 @@ private:
                     return true;
                 };
                 if (!try_truncate(first, target_room)) {
+                    // Strip secondary metadata first so the primary fixit survives tight budgets.
                     first.label.clear();
-                    first.fixit.clear();
-                    first.fix_applies = false;
-                    first.fixes.clear();
                     first.flag.clear();
-                    auto msg = std::move(first.message);
-                    first.message = "[truncated]";
-                    size_t overhead = first.render().size();
-                    size_t omitted = 0;
-                    if (target_room > overhead)
-                        first.message = fs::truncate_head_tail(msg, target_room - overhead, omitted) + first.message;
+                    if (first.fixes.size() > 1) first.fixes.resize(1);
+                    if (!try_truncate(first, target_room)) {
+                        first.fixit.clear();
+                        first.fix_applies = false;
+                        first.fixes.clear();
+                        std::string msg = std::move(first.message);
+                        json::repair_utf8(msg);
+                        first.message = "[truncated]";
+                        size_t overhead = first.render().size();
+                        size_t omitted = 0;
+                        if (target_room > overhead)
+                            first.message = fs::truncate_head_tail(msg, target_room - overhead, omitted) + first.message;
+                    }
                 }
                 diag_bytes = first.render().size();
                 keep = 1;
@@ -1822,9 +1926,11 @@ private:
         size_t error_lost = 0;
         cap_field(resp.error, "error", remaining / 4, available(), error_lost);
         remaining -= resp.error.size();
-        // Leave space for the loss counts even if both captures fit individually.
-        if (resp.stdout_text.size() + resp.stderr_text.size() > available())
+        // Leave space for the loss counts even if both captures fit individually or artifact count is near max.
+        if (resp.stdout_text.size() + resp.stderr_text.size() > available() ||
+            batch.paths.size() + 2 > cfg_.max_artifacts) {
             remaining -= std::min(remaining, size_t{48});
+        }
         size_t err_budget = resp.stderr_text.empty() ? 0 : remaining / 3;
         size_t reserve = resp.stderr_text.size();
         if (reserve <= err_budget) {

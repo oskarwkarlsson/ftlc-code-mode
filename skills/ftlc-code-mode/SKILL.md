@@ -33,7 +33,7 @@ For the CLI, run from the intended workspace and adjust the binary path if insta
 
 Use `ftlc-code-mode check --wall 'cm::write("report.txt", "ready");'` to compile and link a cell before authorizing its execution. It does not write the report. For MCP, **verify that the live `ftlc_eval` schema includes `check`** before using `"check": true`. Older servers may ignore the field and execute the cell. Avoid `reset` and `diff_opt` during checks.
 
-Use `wall` for performance warnings. Read the diagnostic notes, help and fix locations before changing source. On an authorized run, `ubsan` reports can make the evaluation fail even when the process exits zero. Inspect `ubsan_errors` and stderr. Use `diff_opt` separately.
+Use `wall` for `-Wall` and `-Wperf` warnings. Read the diagnostic notes, help and fix locations before changing source. On an authorized run, `ubsan` reports can make the evaluation fail even when the process exits zero. Inspect the `[ubsan-error ...]` status footer (or `ubsan_errors` in structured JSON) and stderr. Use `diff_opt` separately.
 
 ## Interpret results
 

@@ -268,7 +268,10 @@ inline int serve(const Config& cfg) {
             std::string_view cmd = req.str_or("cmd");
             if (cmd == "eval" || cmd == "check") {
                 const auto* cv = req.get("code");
-                if (!cv || !cv->is_string()) {
+                if (cmd == "eval" && req.get("check") != nullptr) {
+                    resp.set("ok", false);
+                    resp.set("error", "use cmd 'check' instead of eval with 'check'");
+                } else if (!cv || !cv->is_string()) {
                     resp.set("ok", false);
                     resp.set("error", "missing string 'code'");
                 } else {

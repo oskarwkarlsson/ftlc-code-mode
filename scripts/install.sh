@@ -40,13 +40,50 @@ commit_active=false
 commit_rotated_previous=false
 commit_had_previous=false
 commit_moved=()
+skill_file=''
+skill_state_file=''
+skill_touched=false
+skill_tmp_file=''
+skill_tmp_digest=''
+skill_links_created=()
 
 recover_commit() {
-    local t failed=false
+    local t l failed=false
+    if [[ -n $skill_tmp_file && -e $skill_tmp_file ]]; then
+        rm -f -- "$skill_tmp_file" || failed=true
+    fi
+    if [[ -n $skill_tmp_digest && -e $skill_tmp_digest ]]; then
+        rm -f -- "$skill_tmp_digest" || failed=true
+    fi
+    if $skill_touched; then
+        if [[ -f $stage/orig-skill/SKILL.md ]]; then
+            if [[ ! -f $skill_file ]] || ! cmp -s -- "$stage/orig-skill/SKILL.md" "$skill_file"; then
+                mv -fT -- "$stage/orig-skill/SKILL.md" "$skill_file" ||
+                    cp -pf -- "$stage/orig-skill/SKILL.md" "$skill_file" ||
+                    failed=true
+            fi
+        elif [[ -n $skill_file && -e $skill_file ]]; then
+            rm -f -- "$skill_file" || failed=true
+        fi
+        if [[ -f $stage/orig-skill/skill.sha256 ]]; then
+            if [[ ! -f $skill_state_file ]] || ! cmp -s -- "$stage/orig-skill/skill.sha256" "$skill_state_file"; then
+                mv -fT -- "$stage/orig-skill/skill.sha256" "$skill_state_file" ||
+                    cp -pf -- "$stage/orig-skill/skill.sha256" "$skill_state_file" ||
+                    failed=true
+            fi
+        elif [[ -n $skill_state_file && -e $skill_state_file ]]; then
+            rm -f -- "$skill_state_file" || failed=true
+        fi
+        if ((${#skill_links_created[@]})); then
+            for l in "${skill_links_created[@]}"; do
+                rm -f -- "$l" || failed=true
+            done
+        fi
+    fi
     if ((${#commit_moved[@]})); then
         for t in "${commit_moved[@]}"; do
             if [[ -f $stage/orig/$t ]]; then
-                if [[ ! -f $commit_dest/$t ]] || ! cmp -s "$stage/orig/$t" "$commit_dest/$t"; then
+                if [[ ! -f $commit_dest/$t ]] || ! cmp -s -- "$stage/orig/$t" "$commit_dest/$t"; then
                     mv -fT -- "$stage/orig/$t" "$commit_dest/$t" ||
                         cp -pf -- "$stage/orig/$t" "$commit_dest/$t" ||
                         failed=true
@@ -67,22 +104,26 @@ recover_commit() {
     fi
     if $failed; then
         printf 'ftlc-update: Failed to fully restore previous installation in %s.\n' "$commit_dest" >&2
-    else
-        printf 'ftlc-update: Restored previous installation in %s.\n' "$commit_dest" >&2
+        return 1
     fi
+    printf 'ftlc-update: Restored previous installation in %s.\n' "$commit_dest" >&2
+    return 0
 }
 
 cleanup() {
-    local status=$?
+    local status=$? keep_stage=false
     set +e
     if $commit_active && [[ -n $stage && -d $stage ]]; then
-        recover_commit
+        if ! recover_commit; then
+            keep_stage=true
+            printf 'ftlc-update: Preserving recovery staging directory: %s\n' "$stage" >&2
+        fi
     fi
     if [[ -n $probe_rt && -d $probe_rt ]]; then
         chmod -R u+w -- "$probe_rt" 2>/dev/null || true
         rm -rf -- "$probe_rt"
     fi
-    if [[ -n $stage && -d $stage ]]; then
+    if ! $keep_stage && [[ -n $stage && -d $stage ]]; then
         chmod -R u+w -- "$stage" 2>/dev/null || true
         rm -rf -- "$stage"
     fi
@@ -100,7 +141,7 @@ validate_backup_dir() {
     for tool in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
         [[ -e $tool || -L $tool ]] || continue
         [[ -f $tool && ! -L $tool ]] || fail 'Unexpected file in backup directory.'
-        case "$(basename "$tool")" in
+        case "${tool##*/}" in
             ftlc|ftlc-code-mode|.ftlc-code-mode.rev|checksums) ;;
             *) fail 'Unexpected file in backup directory.' ;;
         esac
@@ -111,7 +152,7 @@ install_skill() {
     local src="$1/skills/ftlc-code-mode/SKILL.md"
     local base="$HOME/.agent/skills/ftlc-code-mode"
     local state="$HOME/.local/state/ftlc-code-mode"
-    local file="$base/SKILL.md" digest previous='' dir link tmp
+    local file="$base/SKILL.md" digest previous='' dir link
     validate_skill_source "$1"
     if [[ -L $base || -L $file || ( -e $file && ! -f $file ) ]]; then
         printf 'Keeping existing skill path %s\n' "$base" >&2
@@ -120,28 +161,47 @@ install_skill() {
     if [[ -f $state/skill.sha256 ]]; then
         previous=$(<"$state/skill.sha256")
     fi
-    if [[ -f $file ]] && ! cmp -s "$src" "$file"; then
+    if [[ -f $file ]] && ! cmp -s -- "$src" "$file"; then
         digest=$(sha256sum < "$file")
         if [[ ${digest%% *} != "$previous" ]]; then
             printf 'Keeping locally edited skill %s\n' "$file" >&2
             return
         fi
     fi
+    mkdir -p -- "$stage/orig-skill"
+    if [[ -f $file ]]; then
+        cp -p -- "$file" "$stage/orig-skill/SKILL.md"
+    fi
+    if [[ -f $state/skill.sha256 ]]; then
+        cp -p -- "$state/skill.sha256" "$stage/orig-skill/skill.sha256"
+    fi
+    skill_file=$file
+    skill_state_file=$state/skill.sha256
+    skill_links_created=()
+    skill_tmp_file=''
+    skill_tmp_digest=''
+    skill_touched=true
     mkdir -p -- "$base" "$state"
-    if ! cmp -s "$src" "$file"; then
-        tmp=$(mktemp "$base/.skill.XXXXXXXX")
-        install -m 644 "$src" "$tmp"
-        mv -fT -- "$tmp" "$file"
+    # Stage both temp files before replacing SKILL.md so a digest-dir failure cannot leave a mismatch.
+    if [[ ! -f $file ]] || ! cmp -s -- "$src" "$file"; then
+        skill_tmp_file=$(mktemp "$base/.skill.XXXXXXXX")
+        install -m 644 -- "$src" "$skill_tmp_file"
     fi
     digest=$(sha256sum < "$src")
-    tmp=$(mktemp "$state/.digest.XXXXXXXX")
-    printf '%s\n' "${digest%% *}" | tee "$tmp" >/dev/null
-    mv -fT -- "$tmp" "$state/skill.sha256"
+    skill_tmp_digest=$(mktemp "$state/.digest.XXXXXXXX")
+    printf '%s\n' "${digest%% *}" | tee "$skill_tmp_digest" >/dev/null
+    if [[ -n $skill_tmp_file ]]; then
+        mv -fT -- "$skill_tmp_file" "$file"
+        skill_tmp_file=''
+    fi
+    mv -fT -- "$skill_tmp_digest" "$state/skill.sha256"
+    skill_tmp_digest=''
     for dir in "$HOME"/{.agents,.claude,.cursor}/skills; do
         mkdir -p -- "$dir"
         link=$dir/ftlc-code-mode
         if [[ ! -e $link && ! -L $link ]]; then
             ln -sT -- "$base" "$link"
+            skill_links_created+=("$link")
         elif [[ ! $link -ef $base ]]; then
             printf 'Keeping existing agent skill %s\n' "$link" >&2
         fi
@@ -150,18 +210,21 @@ install_skill() {
 }
 
 smoke_test() {
-    local host=$1 compiler=$2 result
+    local host=$1 compiler=$2 result tmp_base=${TMPDIR:-/tmp}
     # Isolate socket and runtime dir in a short private directory so long INSTALL_DIR
     # paths never hit the Unix sun_path limit or leave src-* dirs in XDG_RUNTIME_DIR.
-    probe_rt=$(mktemp -d "${TMPDIR:-/tmp}/ftlc-probe.XXXXXXXX")
-    if (( ${#probe_rt} > 35 )); then
-        rm -rf -- "$probe_rt"
-        probe_rt=$(mktemp -d /tmp/ftlc-probe.XXXXXXXX)
+    # Keep the compiled probe executable under $stage so noexec /tmp mounts still work.
+    if (( ${#tmp_base} > 15 )); then
+        tmp_base=/tmp
     fi
-    result=$(HOME="$probe_rt" XDG_RUNTIME_DIR="$probe_rt" XDG_CACHE_HOME="$probe_rt" \
+    probe_rt=$(mktemp -d "$tmp_base/ftlc-probe.XXXXXXXX")
+    if ! result=$(HOME="$probe_rt" XDG_RUNTIME_DIR="$probe_rt" XDG_CACHE_HOME="$probe_rt" \
         "$host" eval --workspace "$probe_rt" --socket "$probe_rt/p.sock" \
-        --cache-dir "$probe_rt/cache" --no-cache --no-shell --ftlc "$compiler" \
-        'std::printf("%d\n", 6 * 7);') || fail 'Test cell failed. Installation unchanged.'
+        --cache-dir "$stage/probe-cache" --no-cache --no-shell --ftlc "$compiler" \
+        'std::printf("%d\n", 6 * 7);'); then
+        [[ -z $result ]] || printf '%s\n' "$result" >&2
+        fail 'Test cell failed. Installation unchanged.'
+    fi
     rm -rf -- "$probe_rt"
     probe_rt=''
     [[ $result == 42$'\n'* ]] || fail 'Unexpected test cell result. Installation unchanged.'
@@ -170,13 +233,9 @@ smoke_test() {
 main() {
     local repo=https://github.com/oskarwkarlsson/ftlc-code-mode.git
     local releases=https://github.com/rysana-os/ftlc/releases
-    local dest="$HOME/.local/bin" source_dir='' check=false upgrade=false skill=true
+    local dest='' source_dir='' check=false upgrade=false skill=true
     local compiler='' current=missing latest revision installed=unknown tool expected actual
     local rollback=false previous
-    if [[ $0 == */ftlc-update || $0 == ftlc-update ]]; then
-        dest=$(dirname "$(realpath "$0")")
-    fi
-    dest=${INSTALL_DIR:-$dest}
     while (($#)); do
         case "$1" in
             -h|--help) usage; return ;;
@@ -191,26 +250,40 @@ main() {
         shift
     done
     [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Requires x86-64 Linux or WSL.'
-    for tool in curl git sha256sum mktemp realpath awk; do
+    for tool in curl git sha256sum mktemp realpath awk cmp; do
         command -v "$tool" >/dev/null || fail "Install $tool first."
     done
+    if [[ -n ${INSTALL_DIR:-} ]]; then
+        dest=$INSTALL_DIR
+    elif [[ $0 == */ftlc-update || $0 == ftlc-update ]]; then
+        dest=$(dirname -- "$(realpath -- "$0")")
+    elif [[ -n ${HOME:-} ]]; then
+        dest=$HOME/.local/bin
+    else
+        fail 'Set HOME or INSTALL_DIR.'
+    fi
     dest=$(realpath -m -- "$dest")
     previous=$dest/.ftlc-code-mode.previous
     if $rollback && { $check || $upgrade || [[ -n $source_dir ]]; }; then
         fail 'Use --rollback by itself.'
     fi
+    if ! $rollback && ! $check && $skill && [[ -z ${HOME:-} ]]; then
+        fail 'HOME is not set; set HOME or pass --no-skill.'
+    fi
     if [[ -n ${FTLC_BIN:-} ]]; then
         compiler=$(command -v -- "$FTLC_BIN") || fail 'FTLC_BIN is not executable.'
-    elif [[ -x $dest/ftlc ]]; then
+    elif [[ -f $dest/ftlc && -x $dest/ftlc ]]; then
         compiler=$dest/ftlc
-    elif [[ -x $HOME/.local/bin/ftlc ]]; then
+    elif [[ -n ${HOME:-} && -f $HOME/.local/bin/ftlc && -x $HOME/.local/bin/ftlc ]]; then
         compiler=$HOME/.local/bin/ftlc
     else
         compiler=$(command -v ftlc || true)
     fi
-    if [[ -n $compiler ]] && ! $rollback; then
+    if [[ -n $compiler ]]; then
         compiler=$(realpath -- "$compiler")
-        current=$("$compiler" --version) || fail "Cannot run $compiler."
+        if ! $rollback; then
+            current=$("$compiler" --version) || fail "Cannot run $compiler."
+        fi
     fi
     if [[ -f $dest/ftlc-code-mode && -f $dest/.ftlc-code-mode.rev ]]; then
         installed=$(<"$dest/.ftlc-code-mode.rev")
@@ -308,16 +381,16 @@ main() {
     printf 'Building Code Mode %.12s with %s\n' "$revision" "$current"
     FTLC="$compiler" bash "$source_dir/build.sh" "$stage/ftlc-code-mode"
     smoke_test "$stage/ftlc-code-mode" "$compiler"
-    install -m 755 "$source_dir/scripts/install.sh" "$stage/ftlc-update"
+    install -m 755 -- "$source_dir/scripts/install.sh" "$stage/ftlc-update"
     printf '%s\n' "$revision" | tee "$stage/.ftlc-code-mode.rev" >/dev/null
     if $skill; then
         validate_skill_source "$source_dir"
     fi
     local need_backup=false
     if [[ -x $dest/ftlc-code-mode && -f $dest/.ftlc-code-mode.rev ]] &&
-       { ! cmp -s "$dest/ftlc-code-mode" "$stage/ftlc-code-mode" ||
-         ! cmp -s "$dest/.ftlc-code-mode.rev" "$stage/.ftlc-code-mode.rev" ||
-         { [[ $compiler == "$stage/ftlc" ]] && ! cmp -s "$dest/ftlc" "$stage/ftlc"; }; }; then
+       { ! cmp -s -- "$dest/ftlc-code-mode" "$stage/ftlc-code-mode" ||
+         ! cmp -s -- "$dest/.ftlc-code-mode.rev" "$stage/.ftlc-code-mode.rev" ||
+         { [[ $compiler == "$stage/ftlc" ]] && ! cmp -s -- "$dest/ftlc" "$stage/ftlc"; }; }; then
         need_backup=true
         local -a save=(ftlc-code-mode .ftlc-code-mode.rev)
         if [[ -f $dest/ftlc && ! -L $dest/ftlc && ( $compiler == "$dest/ftlc" || $compiler == "$stage/ftlc" ) ]]; then

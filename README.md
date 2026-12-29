@@ -31,7 +31,7 @@ Instead of serial JSON tool calls (`grep` → `read` → `edit` → `sh`) or col
 
 ### Install and update
 
-On **x86-64 Linux or WSL**, install with Bash, Git, curl, awk and GNU coreutils. Review the [installer](scripts/install.sh) before running it.
+On **x86-64 Linux or WSL**, install with Bash, Git, curl, awk, `cmp` (GNU diffutils) and GNU coreutils. Review the [installer](scripts/install.sh) before running it.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oskarwkarlsson/ftlc-code-mode/main/scripts/install.sh | bash
