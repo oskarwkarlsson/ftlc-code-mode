@@ -913,6 +913,129 @@ def test_check_and_runtime_reports(ws, cache):
     print("  [ok] compile-only checks, linked notes, performance warnings and UBSan locations")
 
 
+def test_ubsan_stderr_handling(ws, cache):
+    # 1. Single write vs 2050 x 8192B writes before UB (with newlines, without newlines, and at 16 MiB boundary).
+    one_write = (
+        'std::string chunk(8192, \'x\'); chunk.back() = \'\\n\';\n'
+        'std::fwrite(chunk.data(), 1, chunk.size(), stderr); std::fflush(stderr);\n'
+        'int a[2] = {}; volatile int i = 3; std::printf("%d\\n", a[i]);'
+    )
+    rc, d = eval_json(one_write, ws, cache, extra=["--ubsan"])
+    assert rc != 0 and not d["ok"] and d["exit_code"] == 0 and d["ubsan_errors"] == 1, d
+    assert not d.get("stderr_dropped_bytes") and "cell:3:" in d["stderr"], d
+
+    overflow_nl = (
+        'std::string chunk(8192, \'x\'); chunk.back() = \'\\n\';\n'
+        'for (int n = 0; n < 2050; ++n) std::fwrite(chunk.data(), 1, chunk.size(), stderr);\n'
+        'std::fflush(stderr);\n'
+        'int a[2] = {}; volatile int i = 3; std::printf("%d\\n", a[i]);'
+    )
+    rc, d = eval_json(overflow_nl, ws, cache, extra=["--ubsan"])
+    assert rc != 0 and not d["ok"] and d["exit_code"] == 0 and d["ubsan_errors"] == 1, d
+    assert d.get("stderr_dropped_bytes", 0) > 0, d
+    assert "cell:4:" in d.get("error", ""), d
+
+    overflow_single_line = (
+        'std::string chunk(8192, \'y\');\n'
+        'for (int n = 0; n < 2050; ++n) std::fwrite(chunk.data(), 1, chunk.size(), stderr);\n'
+        'std::fflush(stderr);\n'
+        'int a[2] = {}; volatile int i = 3; std::printf("%d\\n", a[i]);'
+    )
+    rc, d = eval_json(overflow_single_line, ws, cache, extra=["--ubsan"])
+    assert rc != 0 and not d["ok"] and d["exit_code"] == 0 and d["ubsan_errors"] == 1, d
+    assert d.get("stderr_dropped_bytes", 0) > 0 and "cell:4:" in d.get("error", ""), d
+
+    boundary_split = (
+        'std::string chunk(8192, \'z\');\n'
+        'for (int n = 0; n < 2047; ++n) std::fwrite(chunk.data(), 1, chunk.size(), stderr);\n'
+        'std::string pad(8192 - 20, \'p\'); std::fwrite(pad.data(), 1, pad.size(), stderr);\n'
+        'std::fflush(stderr);\n'
+        'int a[2] = {}; volatile int i = 3; std::printf("%d\\n", a[i]);'
+    )
+    rc, d = eval_json(boundary_split, ws, cache, extra=["--ubsan"])
+    assert rc != 0 and not d["ok"] and d["exit_code"] == 0 and d["ubsan_errors"] == 1, d
+    assert d.get("stderr_dropped_bytes", 0) > 0 and "cell:5:" in d.get("error", ""), d
+
+    # 2. Clean program overflowing stderr under --ubsan passes with 0 ubsan_errors.
+    overflow_clean = (
+        'std::string chunk(8192, \'c\'); chunk.back() = \'\\n\';\n'
+        'for (int n = 0; n < 2050; ++n) std::fwrite(chunk.data(), 1, chunk.size(), stderr);\n'
+        'std::fflush(stderr);\n'
+        'std::puts("clean");'
+    )
+    rc, d = eval_json(overflow_clean, ws, cache, extra=["--ubsan"])
+    assert rc == 0 and d["ok"] and d["exit_code"] == 0 and not d.get("ubsan_errors"), d
+    assert d.get("stderr_dropped_bytes", 0) > 0, d
+
+    # 3. Normal printed runtime error samples must not count as UB (both captured and dropped).
+    fake_samples = (
+        'std::fprintf(stderr, "foo.cpp:1:2: runtime error: \\n");\n'
+        'std::fprintf(stderr, "foo.cpp:1:2: runtime error: sample\\n");\n'
+        'std::fprintf(stderr, "foo.cpp:1:2: runtime error: division by zero\\n");\n'
+        'std::puts("ok");'
+    )
+    rc, d = eval_json(fake_samples, ws, cache, extra=["--ubsan"])
+    assert rc == 0 and d["ok"] and not d.get("ubsan_errors"), d
+
+    fake_after_overflow = (
+        'std::string chunk(8192, \'f\'); chunk.back() = \'\\n\';\n'
+        'for (int n = 0; n < 2050; ++n) std::fwrite(chunk.data(), 1, chunk.size(), stderr);\n'
+        'std::fprintf(stderr, "foo.cpp:1:2: runtime error: sample\\n");\n'
+        'std::puts("ok");'
+    )
+    rc, d = eval_json(fake_after_overflow, ws, cache, extra=["--ubsan"])
+    assert rc == 0 and d["ok"] and not d.get("ubsan_errors") and d.get("stderr_dropped_bytes", 0) > 0, d
+
+    # 4. Preserve text printed before a real UBSan report on the same line (cold + cached).
+    same_line = (
+        'std::fputs("BEFORE_UB ", stderr); std::fflush(stderr);\n'
+        'int a[2] = {}; volatile int i = 3; std::printf("%d\\n", a[i]);'
+    )
+    for hit in (False, True):
+        rc, d = eval_json(same_line, ws, cache, extra=["--ubsan"])
+        assert rc != 0 and not d["ok"] and d["ubsan_errors"] == 1 and d["cache_hit"] == hit, d
+        assert "BEFORE_UB cell:2:" in d["stderr"], d
+
+    fake_then_real = (
+        'std::fputs("foo.cpp:1:2: runtime error: fake | ", stderr); std::fflush(stderr);\n'
+        'int a[2] = {}; volatile int i = 3; std::printf("%d\\n", a[i]);'
+    )
+    rc, d = eval_json(fake_then_real, ws, cache, extra=["--ubsan"])
+    assert rc != 0 and not d["ok"] and d["ubsan_errors"] == 1, d
+    assert "foo.cpp:1:2: runtime error: fake | cell:2:" in d["stderr"], d
+
+    # 5. Nonzero exit combined with UBSan appears in text output as well as JSON.
+    ub_nonzero = 'int a[2] = {}; volatile int i = 3; int x = a[i]; (void)x; return 7;'
+    rc, d = eval_json(ub_nonzero, ws, cache, extra=["--ubsan"])
+    assert rc != 0 and not d["ok"] and d["exit_code"] == 7 and d["ubsan_errors"] == 1, d
+    r_txt = run_cli(["eval", "--ubsan", ub_nonzero], ws, cache)
+    assert r_txt.returncode != 0, r_txt
+    assert "[ubsan-error exit 7" in r_txt.stdout and "ubsan 1" in r_txt.stdout, r_txt.stdout
+
+    # 6. Header with spaces in path + #line directive + no leaked .d files.
+    rt = ws.parent / "rt-ubsan"
+    rt.mkdir(exist_ok=True)
+    spaced_hdr = ws / "my ub.hpp"
+    spaced_hdr.write_text("inline int sbad(int i){int a[2]={};return a[i];}\n")
+    rc, d = eval_json(
+        f'#include "{spaced_hdr}"\n'
+        'std::fputs("HDR_PFX ", stderr); std::fflush(stderr);\n'
+        'volatile int i = 3; std::printf("%d\\n", sbad(i));',
+        ws, cache, extra=["--ubsan"], env_extra={"XDG_RUNTIME_DIR": str(rt)},
+    )
+    assert rc != 0 and not d["ok"] and d["ubsan_errors"] == 1, d
+    assert f"HDR_PFX {spaced_hdr}:1:" in d["stderr"], d
+    assert not list(rt.rglob("*.d")), f"leaked depfiles: {list(rt.rglob('*.d'))}"
+
+    rc, d = eval_json(
+        '#line 42 "virtual.cpp"\n'
+        'int a[2] = {}; volatile int i = 3; std::printf("%d\\n", a[i]);',
+        ws, cache, extra=["--ubsan"],
+    )
+    assert rc != 0 and not d["ok"] and d["ubsan_errors"] == 1 and "virtual.cpp:42:" in d["stderr"], d
+    print("  [ok] UBSan overflow detection, false-positive filtering, same-line prefix & nonzero exit")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -927,6 +1050,7 @@ def main():
         print("Running ftlc-code-mode E2E tests...")
         test_cold_and_cached(ws, cache)
         test_check_and_runtime_reports(ws, cache)
+        test_ubsan_stderr_handling(ws, cache)
         test_compiler_swap(ws, cache, sock)
         test_full_main_and_includes(ws, cache)
         test_diagnostics_and_fixits(ws, cache)

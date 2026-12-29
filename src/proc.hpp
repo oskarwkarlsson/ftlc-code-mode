@@ -14,9 +14,15 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cm::proc {
+
+struct StreamObserver {
+    void* ctx = nullptr;
+    void (*on_chunk)(void* ctx, std::string_view chunk) = nullptr;
+};
 
 struct RunResult {
     int exit_code = -1;
@@ -85,7 +91,8 @@ inline RunResult run(const std::vector<std::string>& argv,
                      const std::vector<std::string>& envp,
                      int64_t timeout_ms = 30000,
                      size_t max_capture_bytes = 4 * 1024 * 1024,
-                     std::atomic<bool>* cancel = nullptr) {
+                     std::atomic<bool>* cancel = nullptr,
+                     StreamObserver err_observer = {}) {
     RunResult res;
     if (argv.empty()) {
         res.err = "empty command";
@@ -192,6 +199,9 @@ inline RunResult run(const std::vector<std::string>& argv,
         for (;;) {
             ssize_t n = read(fds[idx], buf, sizeof(buf));
             if (n > 0) {
+                if (idx == 1 && err_observer.on_chunk) {
+                    err_observer.on_chunk(err_observer.ctx, std::string_view(buf, static_cast<size_t>(n)));
+                }
                 size_t take = std::min(static_cast<size_t>(n), max_capture_bytes - dst.size());
                 dst.append(buf, take);
                 (idx == 0 ? res.dropped_out : res.dropped_err) += static_cast<size_t>(n) - take;

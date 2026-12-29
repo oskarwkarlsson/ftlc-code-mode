@@ -32,12 +32,82 @@ fail() {
     exit 1
 }
 
+stage=''
+commit_dest=''
+commit_previous=''
+commit_active=false
+commit_rotated_previous=false
+commit_had_previous=false
+commit_moved=()
+
+recover_commit() {
+    local t failed=false
+    if ((${#commit_moved[@]})); then
+        for t in "${commit_moved[@]}"; do
+            if [[ -f $stage/orig/$t ]]; then
+                if [[ ! -f $commit_dest/$t ]] || ! cmp -s "$stage/orig/$t" "$commit_dest/$t"; then
+                    mv -fT -- "$stage/orig/$t" "$commit_dest/$t" ||
+                        cp -pf -- "$stage/orig/$t" "$commit_dest/$t" ||
+                        failed=true
+                fi
+            else
+                rm -f -- "$commit_dest/$t" || failed=true
+            fi
+        done
+    fi
+    if $commit_rotated_previous; then
+        if [[ -d $commit_previous ]]; then
+            mv -T -- "$commit_previous" "$stage/failed-previous" ||
+                rm -rf -- "$commit_previous" || failed=true
+        fi
+        if $commit_had_previous && [[ -d $stage/retired ]]; then
+            mv -T -- "$stage/retired" "$commit_previous" || failed=true
+        fi
+    fi
+    if $failed; then
+        printf 'ftlc-update: Failed to fully restore previous installation in %s.\n' "$commit_dest" >&2
+    else
+        printf 'ftlc-update: Restored previous installation in %s.\n' "$commit_dest" >&2
+    fi
+}
+
+cleanup() {
+    local status=$?
+    set +e
+    if $commit_active && [[ -n $stage && -d $stage ]]; then
+        recover_commit
+    fi
+    if [[ -n $stage && -d $stage ]]; then
+        chmod -R u+w -- "$stage" 2>/dev/null || true
+        rm -rf -- "$stage"
+    fi
+    return "$status"
+}
+
+validate_skill_source() {
+    local src="$1/skills/ftlc-code-mode/SKILL.md"
+    [[ -f $src && -s $src && ! -L $src ]] || fail "Missing skill: $src"
+}
+
+validate_backup_dir() {
+    local dir=$1 tool
+    [[ -f $dir/checksums && ! -L $dir/checksums ]] || fail 'Unrecognized backup directory.'
+    for tool in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [[ -e $tool || -L $tool ]] || continue
+        [[ -f $tool && ! -L $tool ]] || fail 'Unexpected file in backup directory.'
+        case "$(basename "$tool")" in
+            ftlc|ftlc-code-mode|.ftlc-code-mode.rev|checksums) ;;
+            *) fail 'Unexpected file in backup directory.' ;;
+        esac
+    done
+}
+
 install_skill() {
     local src="$1/skills/ftlc-code-mode/SKILL.md"
     local base="$HOME/.agent/skills/ftlc-code-mode"
     local state="$HOME/.local/state/ftlc-code-mode"
     local file="$base/SKILL.md" digest previous='' dir link tmp
-    [[ -s $src && ! -L $src ]] || fail "Missing skill: $src"
+    validate_skill_source "$1"
     if [[ -L $base || -L $file || ( -e $file && ! -f $file ) ]]; then
         printf 'Keeping existing skill path %s\n' "$base" >&2
         return
@@ -149,26 +219,47 @@ main() {
             fail "Refusing to replace symlink or special file: $dest/$tool"
     done
     stage=$(mktemp -d "$dest/.ftlc-install.XXXXXXXX")
-    trap 'rm -r -- "$stage"' EXIT
-    [[ ! -L $previous ]] || fail 'Refusing a symlinked backup directory.'
+    trap cleanup EXIT
+    [[ ! -L $previous && ( ! -e $previous || -d $previous ) ]] ||
+        fail 'Refusing an invalid backup directory.'
     if $rollback; then
-        [[ -f $previous/checksums ]] || fail 'No previous installation saved.'
+        [[ -d $previous ]] || fail 'No previous installation saved.'
+        validate_backup_dir "$previous"
         local -a restore=(ftlc-code-mode .ftlc-code-mode.rev)
         if [[ -f $previous/ftlc ]]; then
-            [[ ! -L $dest/ftlc && ( -z $compiler || $compiler == "$dest/ftlc" ) ]] ||
+            [[ ! -L $dest/ftlc && ( ! -e $dest/ftlc || -f $dest/ftlc ) ]] ||
+                fail "Refusing to replace symlink or special file: $dest/ftlc"
+            [[ -z $compiler || $compiler == "$dest/ftlc" ]] ||
                 fail 'Cannot roll back over an external compiler.'
             restore+=(ftlc)
             compiler=$stage/ftlc
         fi
+        [[ -n $compiler ]] || fail 'No compiler available to verify rollback.'
         for tool in "${restore[@]}"; do
+            [[ -f $previous/$tool && ! -L $previous/$tool ]] ||
+                fail 'Backup is incomplete. Installation unchanged.'
             cp -p -- "$previous/$tool" "$stage/$tool"
         done
         (cd "$stage" && sha256sum "${restore[@]}") | cmp -s - "$previous/checksums" ||
             fail 'Backup checksum mismatch. Installation unchanged.'
         smoke_test "$stage/ftlc-code-mode" "$compiler"
+        mkdir "$stage/orig"
         for tool in "${restore[@]}"; do
-            mv -fT -- "$stage/$tool" "$dest/$tool"
+            if [[ -e $dest/$tool ]]; then
+                cp -p -- "$dest/$tool" "$stage/orig/$tool"
+            fi
         done
+        commit_dest=$dest
+        commit_previous=$previous
+        commit_had_previous=false
+        commit_rotated_previous=false
+        commit_moved=()
+        commit_active=true
+        for tool in "${restore[@]}"; do
+            commit_moved+=("$tool")
+            mv -fT -- "$stage/$tool" "$dest/$tool" || fail "Failed to restore $dest/$tool."
+        done
+        commit_active=false
         printf 'Restored previous runtime. Save session data and restart your servers.\n'
         return
     fi
@@ -184,7 +275,7 @@ main() {
     [[ -f $source_dir/src/main.cpp && -f $source_dir/build.sh && -f $source_dir/scripts/install.sh ]] ||
         fail 'Expected an FTLC Code Mode checkout containing build.sh and scripts/install.sh.'
     if [[ -z $compiler ]] || $upgrade; then
-        [[ ! -L $dest/ftlc && ( ! -e $dest/ftlc || -x $dest/ftlc ) ]] ||
+        [[ ! -L $dest/ftlc && ( ! -e $dest/ftlc || ( -f $dest/ftlc && -x $dest/ftlc ) ) ]] ||
             fail "Refusing to replace unmanaged file: $dest/ftlc"
         latest=$(fetch "$releases/latest/download/latest.txt")
         [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Invalid upstream FTLC version.'
@@ -205,10 +296,15 @@ main() {
     smoke_test "$stage/ftlc-code-mode" "$compiler"
     install -m 755 "$source_dir/scripts/install.sh" "$stage/ftlc-update"
     printf '%s\n' "$revision" | tee "$stage/.ftlc-code-mode.rev" >/dev/null
+    if $skill; then
+        validate_skill_source "$source_dir"
+    fi
+    local need_backup=false
     if [[ -x $dest/ftlc-code-mode && -f $dest/.ftlc-code-mode.rev ]] &&
        { ! cmp -s "$dest/ftlc-code-mode" "$stage/ftlc-code-mode" ||
          ! cmp -s "$dest/.ftlc-code-mode.rev" "$stage/.ftlc-code-mode.rev" ||
          { [[ $compiler == "$stage/ftlc" ]] && ! cmp -s "$dest/ftlc" "$stage/ftlc"; }; }; then
+        need_backup=true
         local -a save=(ftlc-code-mode .ftlc-code-mode.rev)
         if [[ -f $dest/ftlc && ! -L $dest/ftlc && ( $compiler == "$dest/ftlc" || $compiler == "$stage/ftlc" ) ]]; then
             save+=(ftlc)
@@ -219,28 +315,45 @@ main() {
         done
         (cd "$stage/save" && sha256sum "${save[@]}") | tee "$stage/save/checksums" >/dev/null
         if [[ -d $previous ]]; then
-            [[ -f $previous/checksums ]] || fail 'Unrecognized backup directory.'
-            for tool in "$previous"/* "$previous"/.[!.]* "$previous"/..?*; do
-                [[ -e $tool || -L $tool ]] || continue
-                [[ -f $tool && ! -L $tool ]] || fail 'Unexpected file in backup directory.'
-                case "$(basename "$tool")" in
-                    ftlc|ftlc-code-mode|.ftlc-code-mode.rev|checksums) ;;
-                    *) fail 'Unexpected file in backup directory.' ;;
-                esac
-            done
-            mv -T -- "$previous" "$stage/retired"
+            validate_backup_dir "$previous"
         fi
-        mv -T -- "$stage/save" "$previous"
+    fi
+    local -a targets=()
+    if [[ $compiler == "$stage/ftlc" ]]; then
+        targets+=(ftlc)
+    fi
+    targets+=(ftlc-code-mode ftlc-update .ftlc-code-mode.rev)
+    mkdir "$stage/orig"
+    for tool in "${targets[@]}"; do
+        if [[ -e $dest/$tool ]]; then
+            cp -p -- "$dest/$tool" "$stage/orig/$tool"
+        fi
+    done
+    commit_dest=$dest
+    commit_previous=$previous
+    commit_had_previous=false
+    if [[ -d $previous ]]; then
+        commit_had_previous=true
+    fi
+    commit_rotated_previous=false
+    commit_moved=()
+    commit_active=true
+    for tool in "${targets[@]}"; do
+        commit_moved+=("$tool")
+        mv -fT -- "$stage/$tool" "$dest/$tool" || fail "Failed to install $dest/$tool."
+    done
+    if $need_backup; then
+        if $commit_had_previous; then
+            mv -T -- "$previous" "$stage/retired" || fail 'Failed to rotate previous backup.'
+            commit_rotated_previous=true
+        fi
+        mv -T -- "$stage/save" "$previous" || fail 'Failed to save previous backup.'
+        commit_rotated_previous=true
     fi
     if $skill; then
         install_skill "$source_dir"
     fi
-    if [[ $compiler == "$stage/ftlc" ]]; then
-        mv -fT -- "$compiler" "$dest/ftlc"
-    fi
-    for tool in ftlc-code-mode ftlc-update .ftlc-code-mode.rev; do
-        mv -fT -- "$stage/$tool" "$dest/$tool"
-    done
+    commit_active=false
     printf 'Installed in %s\n' "$dest"
     if [[ $(command -v ftlc-code-mode || true) != "$dest/ftlc-code-mode" ]]; then
         printf "Add to PATH: export PATH=%q:\$PATH\n" "$dest"

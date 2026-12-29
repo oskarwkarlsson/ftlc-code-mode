@@ -280,7 +280,10 @@ struct EvalResponse {
         if (timed_out) out += "timeout";
         else if (compile_failed) out += "compile-err";
         else if (diff_opt_mismatch) out += "diff-opt-mismatch";
-        else if (ubsan_errors) out += "ubsan-error";
+        else if (ubsan_errors) {
+            out += "ubsan-error";
+            if (exit_code != 0) out += " exit " + std::to_string(exit_code);
+        }
         else if (ok) out += check ? "checked" : "ok";
         else out += "exit " + std::to_string(exit_code);
         out += " | -O" + opt + " ";
@@ -668,6 +671,7 @@ public:
 
         std::string key_input = compiler_id_ + "\n" + ftlc_version_ + "\n" + resp.opt + "\n" +
                                 (req.extra_check ? "W" : "") + (req.ubsan ? "U" : "") + "\n" +
+                                (req.ubsan ? source_dir_ + "\n" : std::string{}) +
                                 prelude_hash_ + "\n" + src;
         std::string key = ftl::sha256_hex(key_input).substr(0, 24);
         uint64_t src_id = ++sock_seq_;
@@ -751,6 +755,8 @@ public:
         }
 
         bool have_bin = false;
+        std::vector<std::string> ubsan_files;
+        bool have_ubsan_deps = true;
         if (use_cache && access(bin_path.c_str(), X_OK) == 0) {
             resp.cache_hit = true;
             have_bin = true;
@@ -765,6 +771,7 @@ public:
                 return resp;
             }
             std::string tmp_bin = bin_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(++sock_seq_);
+            std::string dep_path;
             std::vector<std::string> argv = {
                 cfg_.ftlc_bin,
                 "-O" + resp.opt,
@@ -775,7 +782,15 @@ public:
                 argv.push_back("-Wall");
                 argv.push_back("-Wperf");
             }
-            if (req.ubsan) argv.push_back("-fsanitize=undefined");
+            if (req.ubsan) {
+                argv.push_back("-fsanitize=undefined");
+                if (!req.check) {
+                    dep_path = src_path + ".d";
+                    argv.push_back("-MD");
+                    argv.push_back("-MF");
+                    argv.push_back(dep_path);
+                }
+            }
             argv.push_back("-o");
             argv.push_back(tmp_bin);
             argv.push_back(src_path);
@@ -784,6 +799,13 @@ public:
             auto cr = proc::run(argv, cfg_.workspace, envp, std::max<int64_t>(timeout_ms, 60000));
             resp.dropped_err = cr.dropped_err;
             unlink(src_path.c_str());
+            if (!dep_path.empty()) {
+                if (cr.ok()) {
+                    have_ubsan_deps = read_depfile(dep_path, ubsan_files);
+                    collect_line_directive_files(src, ubsan_files);
+                }
+                unlink(dep_path.c_str());
+            }
             resp.compile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - comp_t0)
                                   .count();
@@ -842,7 +864,15 @@ public:
         run_argv.push_back(bin_path);
         for (const auto& a : req.args) run_argv.push_back(a);
 
-        auto rr = proc::run(run_argv, cfg_.workspace, envp, timeout_ms, cfg_.max_artifact_total_bytes);
+        UbsanMatcher ubsan_matcher(mapping, source_dir_, key, ubsan_files, have_ubsan_deps);
+        UbsanTracker ubsan_tracker(ubsan_matcher, cfg_.max_artifact_total_bytes);
+        proc::StreamObserver err_obs{};
+        if (req.ubsan) {
+            err_obs = {&ubsan_tracker, &UbsanTracker::on_chunk_trampoline};
+        }
+
+        auto rr = proc::run(run_argv, cfg_.workspace, envp, timeout_ms, cfg_.max_artifact_total_bytes, nullptr, err_obs);
+        if (req.ubsan) ubsan_tracker.finish();
         resp.dropped_out = rr.dropped_out;
         resp.dropped_err += rr.dropped_err;
         lb.stop();
@@ -853,11 +883,22 @@ public:
         resp.timed_out = rr.timed_out;
         resp.ok = rr.ok();
         resp.stdout_text = fs::clean_terminal_output(rr.out);
-        resp.stderr_text += fs::clean_terminal_output(rr.err);
+        std::string run_err = fs::clean_terminal_output(rr.err);
         if (req.ubsan) {
-            map_ubsan(resp, mapping, key);
-            if (resp.ubsan_errors) resp.ok = false;
+            run_err = ubsan_matcher.rewrite_text(run_err);
+            resp.ubsan_errors = ubsan_tracker.total_count();
+            if (resp.ubsan_errors > 0) {
+                resp.ok = false;
+                if (ubsan_tracker.dropped_count() > 0 && resp.error.empty()) {
+                    resp.error = "ubsan detected " + std::to_string(ubsan_tracker.dropped_count()) +
+                                 " report(s) beyond stderr capture limit";
+                    if (!ubsan_tracker.dropped_preview().empty()) {
+                        resp.error += ":\n" + ubsan_tracker.dropped_preview();
+                    }
+                }
+            }
         }
+        resp.stderr_text += run_err;
         if (resp.timed_out) {
             resp.error = "execution timed out after " + std::to_string(timeout_ms) + "ms";
         }
@@ -1137,48 +1178,387 @@ private:
         }
     };
 
-    // FTLC's recoverable UBSan reports can accompany a successful process exit.
-    static void map_ubsan(EvalResponse& resp, const SourceMap& src, const std::string& key) {
-        std::string_view text = resp.stderr_text;
-        constexpr std::string_view marker = ": runtime error: ";
-        if (!text.contains(marker)) return;
-        auto number = [](std::string_view s) -> int64_t {
-            if (s.empty() || s.size() > 10) return -1;
-            int64_t n = 0;
-            for (char c : s) {
-                if (c < '0' || c > '9') return -1;
-                n = n * 10 + c - '0';
+    static bool read_depfile(const std::string& dep_path, std::vector<std::string>& out) {
+        std::string raw, err;
+        if (!fs::read_file(dep_path, raw, err)) return false;
+        size_t i = 0;
+        bool found_colon = false;
+        while (i < raw.size()) {
+            if (raw[i] == '\\' && i + 1 < raw.size()) {
+                i += 2;
+                continue;
             }
-            return n;
-        };
-        std::string result;
-        while (!text.empty()) {
-            size_t end = text.find('\n');
-            auto line = text.substr(0, end == text.npos ? text.size() : end + 1);
-            text.remove_prefix(line.size());
-            size_t msg = line.find(marker);
-            if (msg != line.npos && msg > 0) {
-                size_t col = line.rfind(':', msg - 1);
-                size_t row = col != line.npos && col ? line.rfind(':', col - 1) : line.npos;
-                if (row != line.npos && number(line.substr(col + 1, msg - col - 1)) >= 0) {
-                    int64_t ln = number(line.substr(row + 1, col - row - 1));
-                    if (ln > 0) {
-                        ++resp.ubsan_errors;
-                        auto file = line.substr(0, row);
-                        // Cached executables retain the original compiler's temporary filename.
-                        if (file.ends_with(".cpp") && file.contains("/cell-" + key + "-")) {
-                            std::string mapped = src.path;
-                            src.map(mapped, ln);
-                            result += mapped + ":" + std::to_string(ln);
-                            line.remove_prefix(col);
+            if (raw[i] == ':' && (i + 1 == raw.size() || raw[i + 1] == ' ' || raw[i + 1] == '\t' ||
+                                  raw[i + 1] == '\r' || raw[i + 1] == '\n' ||
+                                  (raw[i + 1] == '\\' && i + 2 < raw.size() && raw[i + 2] == '\n'))) {
+                ++i;
+                found_colon = true;
+                break;
+            }
+            ++i;
+        }
+        if (!found_colon) return false;
+        while (i < raw.size()) {
+            while (i < raw.size()) {
+                if (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+                    ++i;
+                } else if (raw[i] == '\\' && i + 1 < raw.size() && raw[i + 1] == '\n') {
+                    i += 2;
+                } else if (raw[i] == '\\' && i + 2 < raw.size() && raw[i + 1] == '\r' && raw[i + 2] == '\n') {
+                    i += 3;
+                } else {
+                    break;
+                }
+            }
+            if (i >= raw.size()) break;
+            std::string tok;
+            while (i < raw.size()) {
+                char c = raw[i];
+                if (c == '\\' && i + 1 < raw.size()) {
+                    char next = raw[i + 1];
+                    if (next == '\n') {
+                        i += 2;
+                        break;
+                    }
+                    if (next == '\r' && i + 2 < raw.size() && raw[i + 2] == '\n') {
+                        i += 3;
+                        break;
+                    }
+                    if (next == ' ' || next == '#' || next == ':' || next == '\\') {
+                        tok.push_back(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+                if (c == '$' && i + 1 < raw.size() && raw[i + 1] == '$') {
+                    tok.push_back('$');
+                    i += 2;
+                    continue;
+                }
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') break;
+                tok.push_back(c);
+                ++i;
+            }
+            if (!tok.empty()) out.push_back(std::move(tok));
+        }
+        sort_and_dedup_paths(out);
+        return true;
+    }
+
+    static void collect_line_directive_files(std::string_view src, std::vector<std::string>& out) {
+        size_t pos = 0;
+        bool added = false;
+        while (pos < src.size()) {
+            size_t nl = src.find('\n', pos);
+            std::string_view line = (nl == std::string_view::npos) ? src.substr(pos) : src.substr(pos, nl - pos);
+            size_t i = 0;
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+            if (i < line.size() && line[i] == '#') {
+                ++i;
+                while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+                if (line.substr(i).starts_with("line")) {
+                    i += 4;
+                    if (i < line.size() && (line[i] == ' ' || line[i] == '\t')) {
+                        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+                        size_t dstart = i;
+                        while (i < line.size() && line[i] >= '0' && line[i] <= '9') ++i;
+                        if (i > dstart) {
+                            while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+                            if (i < line.size() && line[i] == '"') {
+                                ++i;
+                                std::string fname;
+                                while (i < line.size() && line[i] != '"') {
+                                    if (line[i] == '\\' && i + 1 < line.size()) {
+                                        fname.push_back(line[i + 1]);
+                                        i += 2;
+                                    } else {
+                                        fname.push_back(line[i++]);
+                                    }
+                                }
+                                if (i < line.size() && line[i] == '"' && !fname.empty()) {
+                                    out.push_back(std::move(fname));
+                                    added = true;
+                                }
+                            }
                         }
                     }
                 }
             }
-            result.append(line);
+            if (nl == std::string_view::npos) break;
+            pos = nl + 1;
         }
-        resp.stderr_text = std::move(result);
+        if (added) sort_and_dedup_paths(out);
     }
+
+    static void sort_and_dedup_paths(std::vector<std::string>& out) {
+        std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) {
+            if (a.size() != b.size()) return a.size() > b.size();
+            return a < b;
+        });
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+    }
+
+    // Matches FTLC's recoverable UBSan reports against compiled source/header paths
+    // so ordinary program stderr text is not miscounted, while preserving any text
+    // written earlier on the same line.
+    struct UbsanMatcher {
+        static constexpr std::string_view kMarker = ": runtime error: ";
+        const SourceMap& src;
+        std::string cell_prefix;
+        std::string prelude_path;
+        const std::vector<std::string>& extra_files;
+        bool have_deps = true;
+        size_t max_path_len = 0;
+
+        UbsanMatcher(const SourceMap& s,
+                     const std::string& source_dir,
+                     const std::string& key,
+                     const std::vector<std::string>& deps,
+                     bool deps_ok)
+            : src(s),
+              cell_prefix(source_dir + "/cell-" + key + "-"),
+              prelude_path(source_dir + "/cm_prelude.hpp"),
+              extra_files(deps),
+              have_deps(deps_ok) {
+            max_path_len = std::max(cell_prefix.size() + 64, prelude_path.size());
+            for (const auto& f : extra_files) max_path_len = std::max(max_path_len, f.size());
+        }
+
+        struct Match {
+            size_t start = 0;
+            size_t row_colon = 0;
+            size_t col_colon = 0;
+            size_t marker_pos = 0;
+            int64_t line_no = 0;
+            bool is_cell = false;
+        };
+
+        static int64_t parse_num(std::string_view s) {
+            if (s.empty() || s.size() > 10) return -1;
+            int64_t n = 0;
+            for (char c : s) {
+                if (c < '0' || c > '9') return -1;
+                n = n * 10 + (c - '0');
+            }
+            return n;
+        }
+
+        static bool is_digits(std::string_view s) {
+            if (s.empty() || s.size() > 20) return false;
+            for (char c : s) {
+                if (c < '0' || c > '9') return false;
+            }
+            return true;
+        }
+
+        static bool is_cell_suffix(std::string_view s) {
+            if (!s.ends_with(".cpp")) return false;
+            s.remove_suffix(4);
+            size_t dash = s.find('-');
+            if (dash == std::string_view::npos) return false;
+            return is_digits(s.substr(0, dash)) && is_digits(s.substr(dash + 1));
+        }
+
+        static bool has_non_ws(std::string_view s) {
+            for (char c : s) {
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return true;
+            }
+            return false;
+        }
+
+        bool find_next(std::string_view line, size_t from, Match& out) const {
+            size_t pos = from;
+            while (pos < line.size()) {
+                size_t msg = line.find(kMarker, pos);
+                if (msg == std::string_view::npos) return false;
+                pos = msg + kMarker.size();
+                if (msg == 0) continue;
+                if (!has_non_ws(line.substr(pos))) continue;
+                size_t col = line.rfind(':', msg - 1);
+                if (col == std::string_view::npos || col == 0) continue;
+                size_t row = line.rfind(':', col - 1);
+                if (row == std::string_view::npos || row == 0) continue;
+                if (parse_num(line.substr(col + 1, msg - col - 1)) < 0) continue;
+                int64_t ln = parse_num(line.substr(row + 1, col - row - 1));
+                if (ln <= 0) continue;
+
+                std::string_view before_row = line.substr(0, row);
+                if (size_t cp = before_row.rfind(cell_prefix);
+                    cp != std::string_view::npos && is_cell_suffix(before_row.substr(cp + cell_prefix.size()))) {
+                    out = {cp, row, col, msg, ln, true};
+                    return true;
+                }
+                if (before_row.ends_with(prelude_path)) {
+                    out = {before_row.size() - prelude_path.size(), row, col, msg, ln, false};
+                    return true;
+                }
+                for (const auto& f : extra_files) {
+                    if (f.empty() || !before_row.ends_with(f)) continue;
+                    size_t st = before_row.size() - f.size();
+                    if (f.front() != '/' && st > 0) {
+                        unsigned char prev = static_cast<unsigned char>(before_row[st - 1]);
+                        if (std::isalnum(prev) || prev == '_' || prev == '.' || prev == '/' || prev == '-') {
+                            continue;
+                        }
+                    }
+                    out = {st, row, col, msg, ln, false};
+                    return true;
+                }
+                if (!have_deps) {
+                    out = {0, row, col, msg, ln, false};
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::string format_match(std::string_view line, const Match& m) const {
+            std::string_view tail = fs::strip_eol(line);
+            if (m.is_cell) {
+                std::string mapped = src.path;
+                int64_t ln = m.line_no;
+                src.map(mapped, ln);
+                std::string out = mapped + ":" + std::to_string(ln);
+                out.append(tail.substr(m.col_colon));
+                return out;
+            }
+            return std::string(tail.substr(m.start));
+        }
+
+        std::string rewrite_text(std::string_view text) const {
+            if (!text.contains(kMarker)) return std::string(text);
+            std::string result;
+            result.reserve(text.size());
+            while (!text.empty()) {
+                size_t end = text.find('\n');
+                std::string_view line = text.substr(0, end == std::string_view::npos ? text.size() : end + 1);
+                text.remove_prefix(line.size());
+                size_t emit_from = 0;
+                size_t search_from = 0;
+                Match m;
+                while (find_next(line, search_from, m)) {
+                    if (m.is_cell && m.start >= emit_from) {
+                        result.append(line.substr(emit_from, m.start - emit_from));
+                        std::string mapped = src.path;
+                        int64_t ln = m.line_no;
+                        src.map(mapped, ln);
+                        result += mapped + ":" + std::to_string(ln);
+                        emit_from = m.col_colon;
+                    }
+                    search_from = m.marker_pos + kMarker.size();
+                }
+                result.append(line.substr(emit_from));
+            }
+            return result;
+        }
+    };
+
+    // Scans raw runtime stderr chunks before proc::run capture truncation.
+    class UbsanTracker {
+    public:
+        UbsanTracker(const UbsanMatcher& matcher, size_t capture_limit)
+            : matcher_(matcher),
+              capture_limit_(capture_limit),
+              tail_keep_(std::max<size_t>(matcher.max_path_len + 512, 4096)),
+              max_buf_(tail_keep_ * 2 + 4096) {}
+
+        static void on_chunk_trampoline(void* ctx, std::string_view chunk) {
+            static_cast<UbsanTracker*>(ctx)->feed(chunk);
+        }
+
+        void feed(std::string_view chunk) {
+            size_t pos = 0;
+            while (pos < chunk.size()) {
+                size_t nl = chunk.find('\n', pos);
+                if (nl == std::string_view::npos) {
+                    append_segment(chunk.substr(pos));
+                    break;
+                }
+                append_segment(chunk.substr(pos, nl - pos));
+                flush_line();
+                stream_pos_ += 1;
+                buf_start_pos_ = stream_pos_;
+                pos = nl + 1;
+            }
+        }
+
+        void finish() {
+            if (!line_buf_.empty()) flush_line();
+        }
+
+        int64_t total_count() const { return total_count_; }
+        int64_t dropped_count() const { return dropped_count_; }
+        const std::string& dropped_preview() const { return dropped_preview_; }
+
+    private:
+        const UbsanMatcher& matcher_;
+        size_t capture_limit_ = 0;
+        size_t tail_keep_ = 4096;
+        size_t max_buf_ = 16384;
+        uint64_t stream_pos_ = 0;
+        uint64_t buf_start_pos_ = 0;
+        std::string line_buf_;
+        int64_t total_count_ = 0;
+        int64_t dropped_count_ = 0;
+        std::string dropped_preview_;
+
+        void record_match(std::string_view line, const UbsanMatcher::Match& m, bool dropped) {
+            ++total_count_;
+            if (dropped) {
+                ++dropped_count_;
+                if (dropped_preview_.size() < 2048) {
+                    std::string formatted = fs::clean_terminal_output(matcher_.format_match(line, m));
+                    if (formatted.size() > 512) formatted.resize(512);
+                    if (!dropped_preview_.empty()) dropped_preview_.push_back('\n');
+                    dropped_preview_ += formatted;
+                }
+            }
+        }
+
+        void append_segment(std::string_view seg) {
+            while (!seg.empty()) {
+                size_t room = max_buf_ > line_buf_.size() ? max_buf_ - line_buf_.size() : 0;
+                if (room == 0) {
+                    trim_overlong_line();
+                    room = max_buf_ - line_buf_.size();
+                }
+                size_t take = std::min(seg.size(), room);
+                line_buf_.append(seg.data(), take);
+                stream_pos_ += take;
+                seg.remove_prefix(take);
+            }
+        }
+
+        void trim_overlong_line() {
+            size_t cut = line_buf_.size() - tail_keep_;
+            if (std::string_view(line_buf_).contains(UbsanMatcher::kMarker)) {
+                size_t search_from = 0;
+                UbsanMatcher::Match m;
+                while (matcher_.find_next(line_buf_, search_from, m)) {
+                    if (m.start >= cut) break;
+                    size_t marker_end = m.marker_pos + UbsanMatcher::kMarker.size();
+                    size_t snippet_end = std::min(line_buf_.size(), marker_end + 256);
+                    bool dropped = (buf_start_pos_ + snippet_end > capture_limit_);
+                    record_match(std::string_view(line_buf_).substr(0, snippet_end), m, dropped);
+                    cut = std::max(cut, std::min(line_buf_.size(), marker_end));
+                    search_from = marker_end;
+                }
+            }
+            line_buf_.erase(0, cut);
+            buf_start_pos_ += cut;
+        }
+
+        void flush_line() {
+            size_t search_from = 0;
+            UbsanMatcher::Match m;
+            bool line_dropped = (buf_start_pos_ + line_buf_.size() > capture_limit_);
+            while (matcher_.find_next(line_buf_, search_from, m)) {
+                record_match(line_buf_, m, line_dropped);
+                search_from = m.marker_pos + UbsanMatcher::kMarker.size();
+            }
+            line_buf_.clear();
+        }
+    };
 
     static void parse_diagnostics(const std::string& raw_err, const SourceMap& src, EvalResponse& resp) {
         size_t pos = 0;

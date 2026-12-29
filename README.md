@@ -113,7 +113,7 @@ The first command compiles and links without writing the report. The second inte
 For MCP, confirm the server advertises `check` in the `ftlc_eval` schema before sending `{"code":"cm::write(\"report.txt\", \"ready\");","check":true}`. **Older MCP servers can ignore unknown fields and execute the cell.** Restart them after upgrading.
 
 - `--wall` enables `-Wall` and `-Wperf`. Diagnostic JSON includes warning flags, help, notes and the compiler's `fixits` when available. `fixit` retains the first suggestion for older clients. Suggestions are never applied automatically.
-- `eval --ubsan` runs the instrumented cell. Recognized runtime reports in captured stderr set `ok=false` and increment `ubsan_errors` even if the program exits zero. `exit_code` preserves the program's exit status. Run `--diff-opt` separately.
+- `eval --ubsan` runs the instrumented cell. Runtime reports from compiled cell or header files are detected across the full runtime stderr stream (even past the 16 MiB capture limit), set `ok=false`, and increment `ubsan_errors` even if the program exits zero. `exit_code` preserves the program's exit status (and nonzero exits also appear in the text footer). Run `--diff-opt` separately.
 
 ### Use as a CLI Daemon
 

@@ -80,4 +80,182 @@ if "$dest/ftlc-update" --compiler --source "$root"; then
 fi
 [[ $(sha256sum "$dest/ftlc-code-mode" "$dest/ftlc-update" "$compiler") == "$before" ]]
 [[ -z $(find "$dest" -name '.ftlc-install.*' -print -quit) ]]
+
+# bd-lll.1: Preserve rollback target A across failed updates (missing skill, failed final move,
+# failed skill install) with distinguishable hosts and bundled compilers, then roll back to A.
+make_checkout() {
+    local dir=$1 tag=$2 with_skill=$3 extra_skill=${4:-}
+    mkdir -p "$dir/src" "$dir/scripts"
+    cp "$root/build.sh" "$dir/"
+    cp "$root/scripts/install.sh" "$dir/scripts/"
+    for f in "$root/src"/*.hpp; do
+        ln -s "$f" "$dir/src/$(basename "$f")"
+    done
+    sed "s/ftlc-code-mode - fast C++23/ftlc-code-mode ($tag) - fast C++23/" "$root/src/main.cpp" > "$dir/src/main.cpp"
+    if [[ $with_skill == yes ]]; then
+        mkdir -p "$dir/skills/ftlc-code-mode"
+        cp "$root/skills/ftlc-code-mode/SKILL.md" "$dir/skills/ftlc-code-mode/"
+        if [[ -n $extra_skill ]]; then
+            printf '\n%s\n' "$extra_skill" >> "$dir/skills/ftlc-code-mode/SKILL.md"
+        fi
+    fi
+}
+
+make_bundled_compiler() {
+    local path=$1 ver=$2 tag=$3
+    cat > "$path" <<EOF
+#!/usr/bin/env bash
+# $tag
+if [[ \${1:-} == --version ]]; then
+    echo "ftlc $ver ($tag)"
+    exit 0
+fi
+exec "$compiler" "\$@"
+EOF
+    chmod 755 "$path"
+}
+
+fake_bin="$scratch/fake-bin"
+mkdir -p "$fake_bin"
+cat > "$fake_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out='' url=''
+while (($#)); do
+    case "$1" in
+        -o) out=$2; shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+case "$url" in
+    */latest.txt)
+        printf '%s\n' "$FAKE_FTLC_VER"
+        ;;
+    */checksums.txt)
+        sum=$(sha256sum < "$FAKE_FTLC_FILE" | awk '{print $1}')
+        printf '%s  ftlc-x64-linux\n' "$sum"
+        ;;
+    */ftlc-x64-linux)
+        cp -- "$FAKE_FTLC_FILE" "$out"
+        ;;
+    *)
+        echo "unexpected curl url: $url" >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod 755 "$fake_bin/curl"
+
+make_checkout "$scratch/src-a" "BUILD_A_MARKER" yes
+make_checkout "$scratch/src-b" "BUILD_B_MARKER" yes
+make_checkout "$scratch/src-c-noskill" "BUILD_C_MARKER" no
+make_checkout "$scratch/src-c-full" "BUILD_C_MARKER" yes "Skill C update"
+make_bundled_compiler "$scratch/comp-a" "9.0.1" "test-A"
+make_bundled_compiler "$scratch/comp-b" "9.0.2" "test-B"
+make_bundled_compiler "$scratch/comp-c" "9.0.3" "test-C"
+
+rb_dest="$scratch/rb-bin"
+rb_home="$scratch/rb-home"
+mkdir -p "$rb_home"
+# Strip the host ftlc's directory from PATH so install.sh manages a bundled compiler in rb_dest.
+comp_dir=$(dirname "$compiler")
+clean_path=$(printf '%s' "$PATH" | awk -v RS=: -v ORS=: -v rm="$comp_dir" '$0 != rm && $0 != ""' | sed 's/:$//')
+
+# Install A with bundled compiler A.
+(
+    unset FTLC_BIN
+    INSTALL_DIR="$rb_dest" HOME="$rb_home" PATH="$fake_bin:$clean_path" \
+        FAKE_FTLC_VER=9.0.1 FAKE_FTLC_FILE="$scratch/comp-a" \
+        bash "$scratch/src-a/scripts/install.sh" --source "$scratch/src-a"
+)
+"$rb_dest/ftlc-code-mode" --help | grep -q 'BUILD_A_MARKER'
+[[ $("$rb_dest/ftlc" --version) == 'ftlc 9.0.1 (test-A)' ]]
+printf 'rev-A\n' > "$rb_dest/.ftlc-code-mode.rev"
+sum_a=$(cd "$rb_dest" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc)
+
+# Upgrade to B with bundled compiler B; A becomes the rollback target.
+(
+    unset FTLC_BIN
+    HOME="$rb_home" PATH="$fake_bin:$clean_path" \
+        FAKE_FTLC_VER=9.0.2 FAKE_FTLC_FILE="$scratch/comp-b" \
+        "$rb_dest/ftlc-update" --compiler --source "$scratch/src-b"
+)
+"$rb_dest/ftlc-code-mode" --help | grep -q 'BUILD_B_MARKER'
+[[ $("$rb_dest/ftlc" --version) == 'ftlc 9.0.2 (test-B)' ]]
+[[ $(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc) == "$sum_a" ]]
+live_b=$(cd "$rb_dest" && sha256sum ftlc-code-mode ftlc-update .ftlc-code-mode.rev ftlc)
+prev_a=$(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc checksums)
+
+# 1) Failed update from buildable checkout missing the skill must preserve B live and A in backup.
+if (
+    unset FTLC_BIN
+    HOME="$rb_home" PATH="$fake_bin:$clean_path" \
+        FAKE_FTLC_VER=9.0.3 FAKE_FTLC_FILE="$scratch/comp-c" \
+        "$rb_dest/ftlc-update" --compiler --source "$scratch/src-c-noskill"
+); then
+    echo 'Missing-skill update unexpectedly succeeded' >&2
+    exit 1
+fi
+[[ $(cd "$rb_dest" && sha256sum ftlc-code-mode ftlc-update .ftlc-code-mode.rev ftlc) == "$live_b" ]]
+[[ $(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc checksums) == "$prev_a" ]]
+
+# 2) Failed final move (after ftlc, ftlc-code-mode, and ftlc-update moved) must recover B and keep A.
+fail_mv_bin="$scratch/fail-mv-bin"
+real_mv=$(command -v mv)
+mkdir -p "$fail_mv_bin"
+cat > "$fail_mv_bin/mv" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    prev_arg=\${last_arg:-}
+    last_arg=\$arg
+done
+if [[ \${last_arg:-} == "$rb_dest/.ftlc-code-mode.rev" && \${prev_arg:-} != */orig/* ]]; then
+    echo "injected mv failure for \$last_arg" >&2
+    exit 1
+fi
+exec "$real_mv" "\$@"
+EOF
+chmod 755 "$fail_mv_bin/mv"
+if (
+    unset FTLC_BIN
+    HOME="$rb_home" PATH="$fail_mv_bin:$fake_bin:$clean_path" \
+        FAKE_FTLC_VER=9.0.3 FAKE_FTLC_FILE="$scratch/comp-c" \
+        "$rb_dest/ftlc-update" --compiler --source "$scratch/src-c-full"
+); then
+    echo 'Failed-final-move update unexpectedly succeeded' >&2
+    exit 1
+fi
+[[ $(cd "$rb_dest" && sha256sum ftlc-code-mode ftlc-update .ftlc-code-mode.rev ftlc) == "$live_b" ]]
+[[ $(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc checksums) == "$prev_a" ]]
+
+# 3) Late failure during install_skill (after binary moves and backup rotation) must recover B and A.
+chmod 555 "$rb_home/.agent/skills/ftlc-code-mode"
+late_rc=0
+(
+    unset FTLC_BIN
+    HOME="$rb_home" PATH="$fake_bin:$clean_path" \
+        FAKE_FTLC_VER=9.0.3 FAKE_FTLC_FILE="$scratch/comp-c" \
+        "$rb_dest/ftlc-update" --compiler --source "$scratch/src-c-full"
+) || late_rc=$?
+chmod 755 "$rb_home/.agent/skills/ftlc-code-mode"
+if [[ $late_rc -eq 0 ]]; then
+    echo 'Late skill-install failure unexpectedly succeeded' >&2
+    exit 1
+fi
+[[ $(cd "$rb_dest" && sha256sum ftlc-code-mode ftlc-update .ftlc-code-mode.rev ftlc) == "$live_b" ]]
+[[ $(cd "$rb_dest/.ftlc-code-mode.previous" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc checksums) == "$prev_a" ]]
+
+# 4) Actual rollback restores host A and bundled compiler A cleanly.
+(
+    unset FTLC_BIN
+    HOME="$rb_home" PATH="$clean_path" "$rb_dest/ftlc-update" --rollback
+)
+[[ $(cd "$rb_dest" && sha256sum ftlc-code-mode .ftlc-code-mode.rev ftlc) == "$sum_a" ]]
+"$rb_dest/ftlc-code-mode" --help | grep -q 'BUILD_A_MARKER'
+[[ $("$rb_dest/ftlc" --version) == 'ftlc 9.0.1 (test-A)' ]]
+rb_res=$("$rb_dest/ftlc-code-mode" eval --workspace "$scratch" --socket "$scratch/rb-no-daemon" \
+    --no-shell --ftlc "$rb_dest/ftlc" 'std::printf("%d\n", 6 * 7);')
+[[ $rb_res == 42* ]]
+[[ -z $(find "$rb_dest" -name '.ftlc-install.*' -print -quit) ]]
 echo 'Installer checks passed.'
