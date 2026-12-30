@@ -40,7 +40,7 @@ Use `wall` for `-Wall` and `-Wperf` warnings. Read the diagnostic notes, help an
 - Check stderr for incomplete searches. Passing a `cm::SearchInfo*` suppresses that warning, so check `truncated()` after each call. Raise the match limit for `more_matches`, narrow the search root for `walk_limited`, and inspect `first_skipped` for skipped inputs. Walks exclude ignored directories and symlinks. Grep skips binary files and caps line previews.
 - Use `cm::read(path, first, last)` for a small line range. Save a longer report with `cm::artifact_write("report", text, "txt")` and print its returned path. Read it promptly. Later evaluations can evict files from the shared 64-file, 16 MiB store.
 - The default rendered response budget is 16 KiB. Check the footer for lost bytes. A partial artifact cannot recover missing output. Rerun a read-only query with a smaller scope or aggregate inside the cell.
-- For compiler failures, follow the reported filename, line and fix suggestions. FTLC builds static executables. Use source or supported headers for dependencies. Includes cause recompilation.
+- For compiler failures, follow the reported filename, line and fix suggestions. FTLC builds static executables. Use source or supported headers for dependencies. Standard and verified workspace includes are cached via dependency hashes, while dynamic/uncertain preprocessor constructs recompile.
 
 ## Carry work across calls
 

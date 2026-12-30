@@ -70,11 +70,25 @@ def main():
             print(f"Tiny cell cold -O0: compile={d0['compile_ms']}ms run={d0['run_ms']}ms total={d0['total_ms']}ms")
             print(f"Tiny cell cold -O3: compile={d3['compile_ms']}ms run={d3['run_ms']}ms total={d3['total_ms']}ms")
             print(f"Tiny cell cached hit (median of 10): server={median([x[1]['total_ms'] for x in hits])}ms wall={median([x[0] for x in hits]):.1f}ms")
-            included = '#include <vector>\nstd::printf("ok\\n");'
-            eval_daemon(included)
-            wall, rebuilt = eval_daemon(included)
-            assert not rebuilt["cache_hit"], rebuilt
-            print(f"Tiny cell with header (recompiled): server={rebuilt['total_ms']}ms wall={wall:.1f}ms")
+            included = '#include <set>\n#include <algorithm>\nstd::set<int> s{3,1,2}; std::printf("%zu\\n", s.size());'
+            _, inc_cold = eval_daemon(included)
+            inc_hits = [eval_daemon(included) for _ in range(5)]
+            assert all(x[1]["cache_hit"] for x in inc_hits), inc_hits
+            print(f"Tiny cell with <set>+<algorithm> (cold -> cached): cold={inc_cold['total_ms']}ms hit_wall={median([x[0] for x in inc_hits]):.1f}ms")
+
+            hdr = ws / "bench_hdr.hpp"
+            hdr.write_text("constexpr int BENCH_VAL = 42;\n")
+            local_inc = f'#include "{hdr}"\nstd::printf("%d\\n", BENCH_VAL);'
+            _, loc_cold = eval_daemon(local_inc)
+            loc_hits = [eval_daemon(local_inc) for _ in range(5)]
+            assert all(x[1]["cache_hit"] for x in loc_hits), loc_hits
+            print(f"Tiny cell with local header (cold -> cached): cold={loc_cold['total_ms']}ms hit_wall={median([x[0] for x in loc_hits]):.1f}ms")
+
+            uncertain = f'#if __has_include("{ws}/missing_opt.hpp")\n#include "{ws}/missing_opt.hpp"\n#endif\nstd::printf("ok\\n");'
+            eval_daemon(uncertain)
+            wall_u, bypass = eval_daemon(uncertain)
+            assert not bypass["cache_hit"], bypass
+            print(f"Tiny cell with __has_include (bypassed): server={bypass['total_ms']}ms wall={wall_u:.1f}ms")
 
             # 2. Compute kernel: modular sum of squares 1..20_000_000 (overflow-free, verified vs python3)
             cpp_compute = """

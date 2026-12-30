@@ -468,7 +468,8 @@ inline void evict_artifacts(const std::string& dir, size_t max_files, size_t max
     closedir(d);
     if (items.size() <= max_files && total <= max_total_bytes) return;
     std::sort(items.begin(), items.end(), [](const Entry& a, const Entry& b) {
-        return a.mtime_ns < b.mtime_ns;
+        if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
+        return a.path.ends_with(".deps") && !b.path.ends_with(".deps");
     });
     size_t count = items.size();
     for (const auto& it : items) {

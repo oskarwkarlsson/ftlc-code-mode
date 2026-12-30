@@ -1302,6 +1302,400 @@ def test_ubsan_stderr_handling(ws, cache):
     print("  [ok] UBSan overflow detection, false-positive filtering, same-line prefix & nonzero exit")
 
 
+def test_dependency_aware_caching(ws, cache, sock):
+    dep_dir = ws / "dep_cache"
+    dep_dir.mkdir(exist_ok=True)
+
+    # 1. '#' in comments/strings caches cleanly across runs.
+    hash_str = '// item #1\nstd::puts("#ff00aa ## heading");'
+    for hit in (False, True):
+        rc, d = eval_json(hash_str, ws, cache)
+        assert rc == 0 and d["ok"] and d["cache_hit"] == hit and "#ff00aa" in d["stdout"], d
+
+    # 2. Stdlib includes (and %:include <set> digraph hoisting) cache cleanly across check -> eval -> eval.
+    stdlib_code = (
+        '#include <algorithm>\n'
+        '#include <map>\n'
+        '%%:include <set>\n'.replace("%%", "%")
+        + 'std::set<int> s{3, 1, 2}; std::map<int,int> m{{1, *s.rbegin()}};\n'
+        'std::printf("%d\\n", m[1]);'
+    )
+    r_chk = run_cli(["check", "--json", stdlib_code], ws, cache)
+    d_chk = json.loads(r_chk.stdout)
+    assert r_chk.returncode == 0 and d_chk["ok"] and d_chk["check"] and d_chk["cache_hit"] is False, d_chk
+    for _ in range(2):
+        rc, d = eval_json(stdlib_code, ws, cache)
+        assert rc == 0 and d["ok"] and d["cache_hit"] is True and d["stdout"].strip() == "3", d
+
+    # 3. Transitive workspace headers: cold -> hit -> same-length edit -> miss -> hit -> broken check -> delete -> restore.
+    sub = dep_dir / "sub"
+    sub.mkdir(exist_ok=True)
+    leaf = sub / "leaf.hpp"
+    mid = dep_dir / "mid.hpp"
+    top = dep_dir / "top.hpp"
+    leaf.write_text("constexpr int LEAF = 7;\n")
+    mid.write_text('#include "sub/leaf.hpp"\nconstexpr int MID = LEAF * 10;\n')
+    top.write_text('#include "mid.hpp"\n')
+    trans_code = f'#include "{top}"\nstd::printf("%d\\n", MID);'
+
+    rc1, d1 = eval_json(trans_code, ws, cache)
+    assert rc1 == 0 and d1["cache_hit"] is False and d1["stdout"].strip() == "70", d1
+    rc2, d2 = eval_json(trans_code, ws, cache)
+    assert rc2 == 0 and d2["cache_hit"] is True and d2["stdout"].strip() == "70", d2
+
+    # Same-length edit (7 -> 9) invalidates immediately despite identical size / close mtime.
+    leaf.write_text("constexpr int LEAF = 9;\n")
+    rc3, d3 = eval_json(trans_code, ws, cache)
+    assert rc3 == 0 and d3["cache_hit"] is False and d3["stdout"].strip() == "90", d3
+    rc4, d4 = eval_json(trans_code, ws, cache)
+    assert rc4 == 0 and d4["cache_hit"] is True and d4["stdout"].strip() == "90", d4
+
+    # Broken header invalidates check cache and reports error.
+    leaf.write_text("constexpr int LEAF = ;\n")
+    r_bad_chk = run_cli(["check", "--json", trans_code], ws, cache)
+    d_bad_chk = json.loads(r_bad_chk.stdout)
+    assert r_bad_chk.returncode != 0 and d_bad_chk["compile_failed"] and d_bad_chk["cache_hit"] is False, d_bad_chk
+
+    # Missing transitive dependency invalidates cache and fails compilation.
+    leaf.unlink()
+    rc_miss, d_miss = eval_json(trans_code, ws, cache)
+    assert rc_miss != 0 and d_miss["compile_failed"] and d_miss["cache_hit"] is False, d_miss
+
+    # Restoring leaf recovers cleanly and re-caches.
+    leaf.write_text("constexpr int LEAF = 5;\n")
+    rc5, d5 = eval_json(trans_code, ws, cache)
+    assert rc5 == 0 and d5["cache_hit"] is False and d5["stdout"].strip() == "50", d5
+    rc6, d6 = eval_json(trans_code, ws, cache)
+    assert rc6 == 0 and d6["cache_hit"] is True and d6["stdout"].strip() == "50", d6
+
+    # 4. Evicted target binary with surviving .deps file cleanly recompiles.
+    for p in list(cache.glob("cell-*")):
+        if not p.name.endswith(".deps"):
+            p.unlink()
+    rc7, d7 = eval_json(trans_code, ws, cache)
+    assert rc7 == 0 and d7["cache_hit"] is False and d7["stdout"].strip() == "50", d7
+    rc8, d8 = eval_json(trans_code, ws, cache)
+    assert rc8 == 0 and d8["cache_hit"] is True and d8["stdout"].strip() == "50", d8
+
+    # 5. Symlinked header and symlinked parent directory retargeting invalidate cache.
+    v1 = dep_dir / "v1.hpp"
+    v2 = dep_dir / "v2.hpp"
+    v1.write_text("constexpr int SYM_VAL = 11;\n")
+    v2.write_text("constexpr int SYM_VAL = 22;\n")
+    sym = dep_dir / "link.hpp"
+    sym.symlink_to(v1)
+    sym_code = f'#include "{sym}"\nstd::printf("%d\\n", SYM_VAL);'
+    rc, d = eval_json(sym_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "11", d
+    rc, d = eval_json(sym_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "11", d
+    tmp_sym = dep_dir / "link.tmp"
+    tmp_sym.symlink_to(v2)
+    tmp_sym.replace(sym)
+    rc, d = eval_json(sym_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "22", d
+    rc, d = eval_json(sym_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "22", d
+
+    dir1 = dep_dir / "dir1"
+    dir2 = dep_dir / "dir2"
+    dir1.mkdir(exist_ok=True)
+    dir2.mkdir(exist_ok=True)
+    (dir1 / "a.hpp").write_text('#include "b.hpp"\n')
+    (dir1 / "b.hpp").write_text("constexpr int DVAL = 101;\n")
+    (dir2 / "a.hpp").write_text('#include "b.hpp"\n')
+    (dir2 / "b.hpp").write_text("constexpr int DVAL = 202;\n")
+    symdir = dep_dir / "symdir"
+    symdir.symlink_to(dir1)
+    sdir_code = f'#include "{symdir / "a.hpp"}"\nstd::printf("%d\\n", DVAL);'
+    rc, d = eval_json(sdir_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "101", d
+    rc, d = eval_json(sdir_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "101", d
+    tmp_sd = dep_dir / "symdir.tmp"
+    tmp_sd.symlink_to(dir2)
+    tmp_sd.replace(symdir)
+    rc, d = eval_json(sdir_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "202", d
+
+    # 5c. Same-content symlink retarget invalidates via (dev, ino) + realpath even when bytes match.
+    same_a = dep_dir / "same_a.hpp"
+    same_b = dep_dir / "same_b.hpp"
+    same_body = "#pragma once\ninline int same_cnt() { return 1; }\n"
+    same_a.write_text(same_body)
+    same_b.write_text(same_body)
+    same_link = dep_dir / "same_link.hpp"
+    same_link.symlink_to(same_a)
+    same_code = f'#include "{same_link}"\nstd::printf("%d\\n", same_cnt());'
+    rc, d = eval_json(same_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "1", d
+    rc, d = eval_json(same_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "1", d
+    tmp_sl = dep_dir / "same_link.tmp"
+    tmp_sl.symlink_to(same_b)
+    tmp_sl.replace(same_link)
+    rc, d = eval_json(same_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "1", d
+    rc, d = eval_json(same_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "1", d
+
+    # 6. C23 #embed caches when unchanged (even with Markdown ## / asm text) and invalidates on edit.
+    blob = dep_dir / "blob.bin"
+    blob.write_bytes(b"ABCD ## asm __DATE__")
+    embed_code = f'static const unsigned char B[] = {{\n#embed "{blob}"\n}};\nstd::printf("%c%c\\n", B[0], B[3]);'
+    rc, d = eval_json(embed_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "AD", d
+    rc, d = eval_json(embed_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "AD", d
+    blob.write_bytes(b"WXYZ ## asm __DATE__")
+    rc, d = eval_json(embed_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "WZ", d
+    rc, d = eval_json(embed_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "WZ", d
+
+    # 7. --ubsan with included header (incl. #line) caches cleanly and preserves UB reports on hits.
+    ub_hdr = dep_dir / "ub_dep.hpp"
+    ub_hdr.write_text('# 77 "dep_spec.y"\ninline int dep_bad(int i){int a[2]={};return a[i];}\n')
+    ub_code = f'#include "{ub_hdr}"\nvolatile int i = 3; std::printf("%d\\n", dep_bad(i));'
+    r_ub_chk = run_cli(["check", "--ubsan", "--json", ub_code], ws, cache)
+    d_ub_chk = json.loads(r_ub_chk.stdout)
+    assert r_ub_chk.returncode == 0 and d_ub_chk["ok"] and d_ub_chk["cache_hit"] is False, d_ub_chk
+    for _ in range(2):
+        rc, d = eval_json(ub_code, ws, cache, extra=["--ubsan"])
+        assert rc != 0 and not d["ok"] and d["cache_hit"] is True and d["ubsan_errors"] == 1, d
+        assert "dep_spec.y:77:" in d["stderr"], d
+
+    # 8. Shared defs with #include on live daemon hit cache when unchanged and invalidate on edit,
+    #    plus cross-boundary defs+code backslash splicing MUST stay bypassed.
+    def_hdr = dep_dir / "def_hdr.hpp"
+    def_hdr.write_text("constexpr int DEF_RATE = 3;\n")
+    dep_sock = ws.parent / "dep-daemon.sock"
+    proc = subprocess.Popen(
+        [BIN, "serve", "--workspace", str(ws), "--cache-dir", str(cache), "--socket", str(dep_sock)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, f"daemon exited early: {proc.stderr.read()}"
+            if dep_sock.exists():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.2)
+                        s.connect(str(dep_sock))
+                    ready = True
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.01)
+        assert ready, "dep daemon socket did not accept connections"
+        assert run_cli(["def", "--replace", f'#include "{def_hdr}"'], ws, cache, sock=dep_sock).returncode == 0
+        def_cell = 'std::printf("%d\\n", DEF_RATE);'
+        rc, d = eval_json(def_cell, ws, cache, sock=dep_sock)
+        assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "3", d
+        rc, d = eval_json(def_cell, ws, cache, sock=dep_sock)
+        assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "3", d
+        def_hdr.write_text("constexpr int DEF_RATE = 8;\n")
+        rc, d = eval_json(def_cell, ws, cache, sock=dep_sock)
+        assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "8", d
+        rc, d = eval_json(def_cell, ws, cache, sock=dep_sock)
+        assert rc == 0 and d["cache_hit"] is True and d["stdout"].strip() == "8", d
+
+        # Cross-boundary defs + code line splice forming __has_include and asm MUST stay bypassed.
+        cross_opt = dep_dir / "cross_opt.hpp"
+        assert run_cli(["def", "--replace", "#if __has_\\"], ws, cache, sock=dep_sock).returncode == 0
+        cross_code = (
+            f'include("{cross_opt}")\n'
+            'constexpr int CROSS_V = 2;\n'
+            '#else\n'
+            'constexpr int CROSS_V = 1;\n'
+            '#endif\n'
+            'int main(){ std::printf("%d\\n", CROSS_V); }'
+        )
+        for _ in range(2):
+            rc, d = eval_json(cross_code, ws, cache, sock=dep_sock)
+            assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "1", d
+        cross_opt.write_text("// now present\n")
+        rc, d = eval_json(cross_code, ws, cache, sock=dep_sock)
+        assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "2", d
+
+        cross_asset = dep_dir / "cross_asset.txt"
+        assert run_cli(["def", "--replace", 'extern "C" const char cblob[]; as\\'], ws, cache, sock=dep_sock).returncode == 0
+        cross_asm = (
+            f'm(".data\\ncblob: .inc" "bin \\"{cross_asset}\\"\\n.byte 0\\n.text");\n'
+            'int main(){ std::printf("%s\\n", cblob); }'
+        )
+        for val in ("X1", "X2"):
+            cross_asset.write_text(val)
+            rc, d = eval_json(cross_asm, ws, cache, sock=dep_sock)
+            assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == val, d
+
+        assert run_cli(["stop"], ws, cache, sock=dep_sock).returncode == 0
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # 9. Conservative bypasses: uncertain constructs MUST never produce a stale cache hit.
+    # 9a. Direct __has_include on absent optional header -> creating file takes effect immediately.
+    opt_hdr = dep_dir / "optional_direct.hpp"
+    hi_code = (
+        f'#if __has_include("{opt_hdr}")\n'
+        f'#include "{opt_hdr}"\n'
+        '#else\n'
+        'constexpr int OPT_D = 1;\n'
+        '#endif\n'
+        'std::printf("%d\\n", OPT_D);'
+    )
+    for _ in range(2):
+        rc, d = eval_json(hi_code, ws, cache)
+        assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "1", d
+    opt_hdr.write_text("constexpr int OPT_D = 2;\n")
+    rc, d = eval_json(hi_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "2", d
+
+    # 9b. Transitive __has_include inside an included header stays bypassed.
+    opt_trans = dep_dir / "optional_trans.hpp"
+    wrap_opt = dep_dir / "wrap_opt.hpp"
+    wrap_opt.write_text(
+        f'#if __has_include("{opt_trans}")\n'
+        f'#include "{opt_trans}"\n'
+        '#else\n'
+        'constexpr int OPT_T = 10;\n'
+        '#endif\n'
+    )
+    hi_trans = f'#include "{wrap_opt}"\nstd::printf("%d\\n", OPT_T);'
+    for _ in range(2):
+        rc, d = eval_json(hi_trans, ws, cache)
+        assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "10", d
+    opt_trans.write_text("constexpr int OPT_T = 20;\n")
+    rc, d = eval_json(hi_trans, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "20", d
+
+    # 9c. __has_embed on absent file -> creating file takes effect immediately.
+    opt_bin = dep_dir / "opt_embed.bin"
+    he_code = (
+        f'#if __has_embed("{opt_bin}")\n'
+        'constexpr int HAS_E = 1;\n'
+        '#else\n'
+        'constexpr int HAS_E = 0;\n'
+        '#endif\n'
+        'std::printf("%d\\n", HAS_E);'
+    )
+    for _ in range(2):
+        rc, d = eval_json(he_code, ws, cache)
+        assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "0", d
+    opt_bin.write_bytes(b"ok")
+    rc, d = eval_json(he_code, ws, cache)
+    assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == "1", d
+
+    # 9d. Split-literal inline asm .incbin and transitive asm .incbin in included header stay bypassed.
+    asm_asset = dep_dir / "asm_asset.txt"
+    asm_asset.write_text("ONE")
+    split_asm = (
+        'extern "C" const char ablob[];\n'
+        f'asm(".data\\nablob: .inc" "bin \\"{asm_asset}\\"\\n.byte 0\\n.text");\n'
+        'int main(){ std::printf("%s\\n", ablob); }'
+    )
+    for val in ("ONE", "TWO"):
+        asm_asset.write_text(val)
+        rc, d = eval_json(split_asm, ws, cache)
+        assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == val, d
+
+    asm_hdr = dep_dir / "asm_hdr.hpp"
+    asm_hdr.write_text(
+        'extern "C" const char hblob[];\n'
+        f'asm(".data\\nhblob: .incbin \\"{asm_asset}\\"\\n.byte 0\\n.text");\n'
+    )
+    asm_inc = f'#include "{asm_hdr}"\nint main(){{ std::printf("%s\\n", hblob); }}'
+    for val in ("THREE", "FOUR"):
+        asm_asset.write_text(val)
+        rc, d = eval_json(asm_inc, ws, cache)
+        assert rc == 0 and d["cache_hit"] is False and d["stdout"].strip() == val, d
+
+    # 9e. Other uncertain constructs & adversarial preprocessor evasions MUST stay bypassed on repeat.
+    macro_hdr = dep_dir / "macro_t.hpp"
+    macro_hdr.write_text("constexpr int MV = 42;\n")
+    adv_opt = dep_dir / "adv_opt.hpp"
+    adv_asset = dep_dir / "adv_asset.txt"
+    adv_asset.write_text("INIT")
+    bypass_cases = [
+        ("token_paste", '#define CAT(a,b) a##b\nint xy = 7; std::printf("%d\\n", CAT(x,y));', "7"),
+        ("mixed_paste_1", '#define CAT(a,b) a#%:b\nint xy = 7; std::printf("%d\\n", CAT(x,y));', "7"),
+        ("mixed_paste_2", '#define CAT(a,b) a%:#b\nint xy = 7; std::printf("%d\\n", CAT(x,y));', "7"),
+        ("macro_include", f'#define H "{macro_hdr}"\n#include H\nstd::printf("%d\\n", MV);', "42"),
+        ("quoted_stdlib", '#include "vector"\nstd::vector<int> v{1,2}; std::printf("%zu\\n", v.size());', "2"),
+        ("date_macro", 'std::printf("%zu\\n", std::strlen(__DATE__));', None),
+        ("if0_apostrophe", f"#if 0\ndon't swallow next directive\n#endif\n#define H \"{macro_hdr}\"\n#include H\nstd::printf(\"%d\\n\", MV);", "42"),
+        ("multiline_dir_comment", f'#define H "{macro_hdr}"\n#/*\n*/include H\nstd::printf("%d\\n", MV);', "42"),
+        ("return_raw_str", (
+            'const char* f() {\n    return R"(\n/*\n)";\n}\n'
+            '#define CAT(a,b) a##b\n'
+            f'#if CAT(__has_, include)("{adv_opt}")\nconstexpr int X = 2;\n#else\nconstexpr int X = 1;\n#endif\n'
+            '// */\nint main() { (void)f(); std::printf("%d\\n", X); }'
+        ), "1"),
+        ("invalid_raw_delim", (
+            '#define R\nconst char* s = R" (";\n(void)s;\n'
+            '#define CAT(a,b) a##b\n'
+            f'#if CAT(__has_, include)("{adv_opt}")\nconstexpr int X = 2;\n#else\nconstexpr int X = 1;\n#endif\n'
+            'std::printf("%d\\n", X);'
+        ), "1"),
+        ("digit_sep_dir_comment", (
+            '#define A 1\'000 /*\nR"(\n*/\n'
+            '#define CAT(a,b) a##b\n'
+            f'#if CAT(__has_, include)("{adv_opt}")\nconstexpr int X = 2;\n#else\nconstexpr int X = 1;\n#endif\n'
+            '// )"\nint main() { std::printf("%d\\n", X); }'
+        ), "1"),
+        ("bs_space_nl_has_inc", (
+            f'#if __has_\\ \ninclude("{adv_opt}")\nconstexpr int X = 2;\n#else\nconstexpr int X = 1;\n#endif\n'
+            'std::printf("%d\\n", X);'
+        ), "1"),
+        ("bs_space_nl_asm", (
+            'extern "C" const char sblob[];\n'
+            f'a\\ \nsm(".data\\nsblob: .inc" "bin \\"{adv_asset}\\"\\n.byte 0\\n.text");\n'
+            'int main(){ std::printf("%s\\n", sblob); }'
+        ), "INIT"),
+        ("bs_vtab_comment", (
+            '// comment \\\x0b\n'
+            '#define CAT(a,b) a##b\n'
+            f'#if CAT(__has_, include)("{adv_opt}")\nconstexpr int X = 2;\n#else\nconstexpr int X = 1;\n#endif\n'
+            'std::printf("%d\\n", X);'
+        ), "1"),
+    ]
+    for label, bcode, expect in bypass_cases:
+        for attempt in (1, 2):
+            rc, d = eval_json(bcode, ws, cache)
+            assert rc == 0 and d["ok"] and d["cache_hit"] is False, (label, attempt, d)
+            if expect is not None:
+                assert d["stdout"].strip() == expect, (label, attempt, d)
+
+    # Confirm creating adv_opt / editing adv_asset immediately changes results on the adversarial repros.
+    adv_opt.write_text("// present\n")
+    adv_asset.write_text("NEXT")
+    for label, bcode, expect in [
+        ("return_raw_str", bypass_cases[8][1], "2"),
+        ("invalid_raw_delim", bypass_cases[9][1], "2"),
+        ("digit_sep_dir_comment", bypass_cases[10][1], "2"),
+        ("bs_space_nl_has_inc", bypass_cases[11][1], "2"),
+        ("bs_space_nl_asm", bypass_cases[12][1], "NEXT"),
+        ("bs_vtab_comment", bypass_cases[13][1], "2"),
+    ]:
+        rc, d = eval_json(bcode, ws, cache)
+        assert rc == 0 and d["ok"] and d["cache_hit"] is False and d["stdout"].strip() == expect, (label, d)
+
+    # 9f. FIFO referenced in inactive #if 0 #include must not block snapshot/dep-cache open().
+    fifo_hdr = dep_dir / "pipe_hdr.hpp"
+    if not fifo_hdr.exists():
+        os.mkfifo(fifo_hdr)
+    rc, d = eval_json(f'#if 0\n#include "{fifo_hdr}"\n#endif\nstd::puts("fifo-ok");',
+                      ws, cache, extra=["--timeout-ms", "2000"])
+    assert rc == 0 and d["ok"] and d["cache_hit"] is False and d["stdout"].strip() == "fifo-ok", d
+
+    print("  [ok] dependency-aware caching (stdlib, transitive headers, symlinks, #embed, defs, UBSan, conservative bypasses)")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -1331,6 +1725,7 @@ def main():
         test_cleanup_and_sigterm(ws, cache, sock)
         test_hardening_regressions(ws, cache, sock)
         test_header_changes(ws, cache)
+        test_dependency_aware_caching(ws, cache, sock)
         test_diagnostic_retention(ws, cache)
         test_output_integrity(ws, cache)
         test_search_completeness(ws, cache)

@@ -2,10 +2,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -696,14 +698,24 @@ public:
                                std::to_string(src_id) + ".cpp";
         SourceMap mapping{src_path, preamble_lines, defs_lines, top_lines, user_line_offset};
         std::string bin_path = cfg_.cache_dir + "/cell-" + key;
+        std::string deps_path = cfg_.cache_dir + "/cell-" + key + ".deps";
 
-        // A dependency file misses absent optional headers and embedded assets. A macro can
-        // pull in a changed header. Check user inputs, not our hashed prelude.
-        auto may_preprocess = [](std::string_view s) {
-            return s.contains('#') || s.contains("%:") || s.contains("%\\") || s.contains(".incbin");
+        // Cells without preprocessor markers use the fast direct cache path (cell-<key>) unless
+        // they contain uncertain constructs (e.g. inline asm/.incbin or time macros).
+        // Cells with preprocessor markers use two-level dependency-aware caching (cell-<key>.deps
+        // -> content-addressed cell-<final_key>) via FTLC -MD -MF, retaining conservative bypass
+        // whenever dependency discovery is uncertain (__has_include, __has_embed, asm/.incbin,
+        // token pasting, include_next, macro-computed includes, or shadowable quoted includes).
+        auto has_pp_marker = [](std::string_view s) {
+            return s.contains('#') || s.contains("%:") || s.contains("%\\") || s.contains("??=");
         };
-        bool use_cache = !compiler_id_.empty() && req.cache && cfg_.cache_enabled && !req.diff_opt && !req.extra_check &&
-                         !may_preprocess(req.code) && !may_preprocess(defs);
+        bool use_cache = !compiler_id_.empty() && req.cache && cfg_.cache_enabled && !req.diff_opt && !req.extra_check;
+        bool needs_dep_cache = has_pp_marker(req.code) || has_pp_marker(defs);
+        DepSafetyResult src_safety;
+        if (use_cache) {
+            src_safety = analyze_dep_safety(src);
+            if (!src_safety.safe) use_cache = false;
+        }
         std::string env_err;
 
         // Handle --diff-opt (compile & compare -O0 vs -O<opt> via FTLC).
@@ -774,10 +786,29 @@ public:
         bool have_bin = false;
         std::vector<std::string> ubsan_files;
         bool have_ubsan_deps = true;
-        if (use_cache && access(bin_path.c_str(), X_OK) == 0) {
-            resp.cache_hit = true;
-            have_bin = true;
-            (void)utimensat(AT_FDCWD, bin_path.c_str(), nullptr, 0);
+        std::string prelude_path = source_dir_ + "/cm_prelude.hpp";
+        if (use_cache) {
+            if (!needs_dep_cache) {
+                if (access(bin_path.c_str(), X_OK) == 0) {
+                    resp.cache_hit = true;
+                    have_bin = true;
+                    (void)utimensat(AT_FDCWD, bin_path.c_str(), nullptr, 0);
+                }
+            } else {
+                std::string resolved_bin;
+                std::vector<std::string> cached_deps;
+                if (load_dep_cache(deps_path, cfg_.cache_dir, resolved_bin, cached_deps)) {
+                    bin_path = std::move(resolved_bin);
+                    resp.cache_hit = true;
+                    have_bin = true;
+                    if (req.ubsan && !req.check) {
+                        ubsan_files = std::move(cached_deps);
+                        sort_and_dedup_paths(ubsan_files);
+                        collect_line_directive_files(src, ubsan_files);
+                        collect_header_line_directives(ubsan_files, src_path, prelude_path);
+                    }
+                }
+            }
         }
 
         if (!have_bin) {
@@ -799,28 +830,39 @@ public:
                 argv.push_back("-Wall");
                 argv.push_back("-Wperf");
             }
-            if (req.ubsan) {
-                argv.push_back("-fsanitize=undefined");
-                if (!req.check) {
-                    dep_path = src_path + ".d";
-                    argv.push_back("-MD");
-                    argv.push_back("-MF");
-                    argv.push_back(dep_path);
-                }
+            if (req.ubsan) argv.push_back("-fsanitize=undefined");
+            bool want_depfile = (use_cache && needs_dep_cache) || (req.ubsan && !req.check);
+            if (want_depfile) {
+                dep_path = src_path + ".d";
+                argv.push_back("-MD");
+                argv.push_back("-MF");
+                argv.push_back(dep_path);
             }
             argv.push_back("-o");
             argv.push_back(tmp_bin);
             argv.push_back(src_path);
 
             auto envp = filter_env(cfg_.allow_env);
+            std::map<std::string, VerifiedFile> pre_snaps;
+            if (use_cache && needs_dep_cache) {
+                snapshot_direct_targets(src_safety, source_dir_, prelude_path, pre_snaps);
+            }
+            struct timespec compile_t0 {};
+            bool have_compile_t0 = (clock_gettime(CLOCK_REALTIME, &compile_t0) == 0);
             auto cr = proc::run(argv, cfg_.workspace, envp, std::max<int64_t>(timeout_ms, 60000), 4 * 1024 * 1024, cancel);
             resp.dropped_err = cr.dropped_err;
             unlink(src_path.c_str());
+            std::vector<std::string> raw_dep_files;
+            bool depfile_ok = false;
             if (!dep_path.empty()) {
                 if (cr.ok()) {
-                    have_ubsan_deps = read_depfile(dep_path, ubsan_files);
-                    collect_line_directive_files(src, ubsan_files);
-                    collect_header_line_directives(ubsan_files, src_path, source_dir_ + "/cm_prelude.hpp");
+                    depfile_ok = read_depfile(dep_path, raw_dep_files);
+                    if (req.ubsan && !req.check) {
+                        have_ubsan_deps = depfile_ok;
+                        ubsan_files = raw_dep_files;
+                        collect_line_directive_files(src, ubsan_files);
+                        collect_header_line_directives(ubsan_files, src_path, prelude_path);
+                    }
                 }
                 unlink(dep_path.c_str());
             }
@@ -846,12 +888,40 @@ public:
             if (use_cache && (!resp.diagnostics.empty() || !resp.stderr_text.empty() || cr.dropped_err > 0)) {
                 use_cache = false;
             }
-            if (use_cache) {
+            if (use_cache && !needs_dep_cache) {
                 if (rename(tmp_bin.c_str(), bin_path.c_str()) != 0) {
                     use_cache = false;
                     bin_path = tmp_bin;
                 } else {
-                    fs::evict_artifacts(cfg_.cache_dir, cfg_.max_cache_files, cfg_.max_cache_bytes);
+                    (void)utimensat(AT_FDCWD, bin_path.c_str(), nullptr, 0);
+                    fs::ArtifactBatch keep;
+                    keep.paths.push_back(bin_path);
+                    fs::evict_artifacts(cfg_.cache_dir, cfg_.max_cache_files, cfg_.max_cache_bytes, &keep);
+                }
+            } else if (use_cache && needs_dep_cache) {
+                std::string manifest_body;
+                if (depfile_ok && have_compile_t0 &&
+                    build_verified_dep_manifest(raw_dep_files, src_path, prelude_path, source_dir_,
+                                                src_safety, pre_snaps, compile_t0, manifest_body)) {
+                    std::string final_key = ftl::sha256_hex(key + "\n" + manifest_body).substr(0, 24);
+                    std::string final_bin = cfg_.cache_dir + "/cell-" + final_key;
+                    std::string manifest = "v2 " + final_key + "\n" + manifest_body;
+                    if (rename(tmp_bin.c_str(), final_bin.c_str()) == 0) {
+                        bin_path = final_bin;
+                        std::string werr;
+                        (void)fs::write_atomic(deps_path, manifest, werr, 0600);
+                        (void)utimensat(AT_FDCWD, final_bin.c_str(), nullptr, 0);
+                        fs::ArtifactBatch keep;
+                        keep.paths.push_back(final_bin);
+                        keep.paths.push_back(deps_path);
+                        fs::evict_artifacts(cfg_.cache_dir, cfg_.max_cache_files, cfg_.max_cache_bytes, &keep);
+                    } else {
+                        use_cache = false;
+                        bin_path = tmp_bin;
+                    }
+                } else {
+                    use_cache = false;
+                    bin_path = tmp_bin;
                 }
             } else {
                 bin_path = tmp_bin;
@@ -1047,7 +1117,7 @@ private:
                 continue;
             }
             // Raw string literal: (R|LR|uR|UR|u8R)"delim(...)delim"
-            if (!(std::isalnum(static_cast<unsigned char>(prev_nonws)) || prev_nonws == '_')) {
+            if (i == 0 || !is_ident_char(code[i - 1])) {
                 size_t rpos = std::string_view::npos;
                 if (code.substr(i).starts_with("u8R\"")) rpos = i + 2;
                 else if ((c == 'L' || c == 'u' || c == 'U') && i + 2 < code.size() &&
@@ -1056,7 +1126,8 @@ private:
                 if (rpos != std::string_view::npos) {
                     size_t dstart = rpos + 2;
                     size_t paren = code.find('(', dstart);
-                    if (paren != std::string_view::npos && paren - dstart <= 16) {
+                    if (paren != std::string_view::npos && paren - dstart <= 16 &&
+                        is_valid_raw_delim(code.substr(dstart, paren - dstart))) {
                         std::string end_tok = ")" + std::string(code.substr(dstart, paren - dstart)) + "\"";
                         size_t close_pos = code.find(end_tok, paren + 1);
                         i = (close_pos == std::string_view::npos) ? code.size() : close_pos + end_tok.size();
@@ -1066,8 +1137,7 @@ private:
                 }
             }
             // Numeric literal (including C++14 digit separators like 1'000 and 0xFF'AA).
-            if (std::isdigit(static_cast<unsigned char>(c)) &&
-                !(std::isalnum(static_cast<unsigned char>(prev_nonws)) || prev_nonws == '_')) {
+            if (std::isdigit(static_cast<unsigned char>(c)) && (i == 0 || !is_ident_char(code[i - 1]))) {
                 ++i;
                 while (i < code.size() &&
                        (std::isalnum(static_cast<unsigned char>(code[i])) || code[i] == '\'' || code[i] == '.')) {
@@ -1166,10 +1236,17 @@ private:
             bool cont_here = false;
             {
                 std::string_view no_eol = fs::strip_eol(line);
+                while (!no_eol.empty() && (no_eol.back() == ' ' || no_eol.back() == '\t')) no_eol.remove_suffix(1);
                 if (!no_eol.empty() && no_eol.back() == '\\') cont_here = true;
             }
-            if (in_top && (in_cont || trimmed.starts_with("#include") || trimmed.starts_with("#pragma") ||
-                           trimmed.starts_with("#define") || trimmed.starts_with("using namespace ") ||
+            auto is_hoistable_pp = [](std::string_view t) {
+                if (t.starts_with("#")) t.remove_prefix(1);
+                else if (t.starts_with("%:")) t.remove_prefix(2);
+                else return false;
+                while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.remove_prefix(1);
+                return t.starts_with("include") || t.starts_with("pragma") || t.starts_with("define");
+            };
+            if (in_top && (in_cont || is_hoistable_pp(trimmed) || trimmed.starts_with("using namespace ") ||
                            trimmed.starts_with("//") || trimmed.empty() || trimmed == "\n" || trimmed == "\r\n")) {
                 top.append(line);
                 in_cont = cont_here;
@@ -1213,6 +1290,669 @@ private:
             item.set("line", line);
         }
     };
+
+    struct DepSafetyResult {
+        bool safe = true;
+        std::vector<std::string> quoted_includes;
+        std::vector<std::string> quoted_embeds;
+        std::vector<std::string> angle_includes;
+    };
+
+    struct VerifiedFile {
+        std::string real_path;
+        std::string sha256;
+        std::string body;
+        dev_t dev = 0;
+        ino_t ino = 0;
+    };
+
+    // C++23 phase-2 line splicing: FTLC splices backslash followed by [ \t]*\r?\n.
+    // Flag ambiguous \v/\f continuations so analyze_dep_safety conservatively bypasses
+    // regardless of whether a compiler splices vertical tab / form feed.
+    static std::string_view splice_backslash_newlines(std::string_view raw,
+                                                      std::string& storage,
+                                                      bool& did_splice,
+                                                      bool& ambiguous_splice) {
+        did_splice = false;
+        ambiguous_splice = false;
+        if (!raw.contains('\\')) return raw;
+        storage.clear();
+        storage.reserve(raw.size());
+        for (size_t i = 0; i < raw.size();) {
+            if (raw[i] == '\\') {
+                size_t j = i + 1;
+                bool saw_vf = false;
+                while (j < raw.size() && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\v' || raw[j] == '\f')) {
+                    if (raw[j] == '\v' || raw[j] == '\f') saw_vf = true;
+                    ++j;
+                }
+                if (j < raw.size() && raw[j] == '\r') ++j;
+                if (j < raw.size() && raw[j] == '\n') {
+                    if (saw_vf) {
+                        ambiguous_splice = true;
+                    } else {
+                        did_splice = true;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            storage.push_back(raw[i++]);
+        }
+        return did_splice ? std::string_view(storage) : raw;
+    }
+
+    static bool is_ident_char(char c) {
+        unsigned char u = static_cast<unsigned char>(c);
+        return std::isalnum(u) || u == '_';
+    }
+
+    static bool is_valid_raw_delim(std::string_view d) {
+        if (d.size() > 16) return false;
+        for (char c : d) {
+            unsigned char u = static_cast<unsigned char>(c);
+            if (u < 0x21 || u > 0x7E || c == '(' || c == ')' || c == '\\') return false;
+        }
+        return true;
+    }
+
+    static bool contains_ident_token(std::string_view s, std::string_view tok) {
+        size_t pos = 0;
+        while ((pos = s.find(tok, pos)) != std::string_view::npos) {
+            bool left_ok = (pos == 0) || !is_ident_char(s[pos - 1]);
+            bool right_ok = (pos + tok.size() == s.size()) || !is_ident_char(s[pos + tok.size()]);
+            if (left_ok && right_ok) return true;
+            pos += tok.size();
+        }
+        return false;
+    }
+
+    // Conservatively analyzes source text for constructs that FTLC -MD -MF cannot
+    // track reliably (absent optional headers/embeds, inline asm/.incbin, dynamic
+    // date/time macros, macro token pasting, include_next, macro-computed includes).
+    // Collects all quoted #include / #embed targets for post-compile resolution checks.
+    static DepSafetyResult analyze_dep_safety(std::string_view raw) {
+        DepSafetyResult res;
+        std::string spliced_buf;
+        bool did_splice = false;
+        bool ambiguous_splice = false;
+        std::string_view s = splice_backslash_newlines(raw, spliced_buf, did_splice, ambiguous_splice);
+
+        // Bypass on ambiguous \v/\f continuations, or if both a spliced line continuation
+        // and a raw string appear in the same source (raw strings revert phase-2 splicing).
+        if (ambiguous_splice || (did_splice && s.contains("R\""))) {
+            res.safe = false;
+            return res;
+        }
+
+        if (s.contains("__has_include") || s.contains("__has_embed") || s.contains("include_next") ||
+            s.contains(".incbin") || s.contains("__DATE__") || s.contains("__TIME__") ||
+            s.contains("__TIMESTAMP__") || s.contains("??=") || s.contains("??/") ||
+            contains_ident_token(s, "asm") || contains_ident_token(s, "__asm") ||
+            contains_ident_token(s, "__asm__")) {
+            res.safe = false;
+            return res;
+        }
+
+        bool at_line_start = true;
+        size_t i = 0;
+        while (i < s.size()) {
+            char c = s[i];
+            if (c == '\n') {
+                at_line_start = true;
+                ++i;
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') {
+                ++i;
+                continue;
+            }
+            if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+                i += 2;
+                while (i < s.size() && s[i] != '\n') ++i;
+                continue;
+            }
+            if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < s.size() && !(s[i] == '*' && s[i + 1] == '/')) {
+                    if (s[i] == '\n') at_line_start = true;
+                    ++i;
+                }
+                i = std::min(s.size(), i + 2);
+                continue;
+            }
+            if (at_line_start && (c == '#' || (c == '%' && i + 1 < s.size() && s[i + 1] == ':'))) {
+                size_t dir_start = (c == '#') ? (i + 1) : (i + 2);
+                size_t nl = s.find('\n', dir_start);
+                std::string_view line = (nl == std::string_view::npos) ? s.substr(dir_start)
+                                                                       : s.substr(dir_start, nl - dir_start);
+                // Token pasting (including mixed digraph forms #%:, %:#) in any directive can
+                // synthesize __has_include, asm, etc. Raw strings in directives can span lines.
+                if (line.contains("##") || line.contains("%:%:") || line.contains("#%:") ||
+                    line.contains("%:#") || line.contains("R\"")) {
+                    res.safe = false;
+                    return res;
+                }
+                // Reject multi-line block comments or unclosed quotes starting inside a directive.
+                for (size_t m = 0; m < line.size();) {
+                    if (line[m] == '/' && m + 1 < line.size() && line[m + 1] == '/') break;
+                    if (line[m] == '/' && m + 1 < line.size() && line[m + 1] == '*') {
+                        size_t close = line.find("*/", m + 2);
+                        if (close == std::string_view::npos) {
+                            res.safe = false;
+                            return res;
+                        }
+                        m = close + 2;
+                        continue;
+                    }
+                    if (std::isdigit(static_cast<unsigned char>(line[m])) &&
+                        (m == 0 || !is_ident_char(line[m - 1]))) {
+                        ++m;
+                        while (m < line.size() && (is_ident_char(line[m]) || line[m] == '\'' || line[m] == '.')) ++m;
+                        continue;
+                    }
+                    if (line[m] == '"' || line[m] == '\'') {
+                        char q = line[m++];
+                        bool closed = false;
+                        while (m < line.size()) {
+                            if (line[m] == '\\' && m + 1 < line.size()) m += 2;
+                            else if (line[m] == q) {
+                                ++m;
+                                closed = true;
+                                break;
+                            } else {
+                                ++m;
+                            }
+                        }
+                        if (!closed) {
+                            res.safe = false;
+                            return res;
+                        }
+                        continue;
+                    }
+                    ++m;
+                }
+                auto skip_ws_comments = [](std::string_view lv, size_t& k) {
+                    while (k < lv.size()) {
+                        if (lv[k] == ' ' || lv[k] == '\t' || lv[k] == '\r' || lv[k] == '\v' || lv[k] == '\f') {
+                            ++k;
+                        } else if (k + 1 < lv.size() && lv[k] == '/' && lv[k + 1] == '*') {
+                            k += 2;
+                            while (k + 1 < lv.size() && !(lv[k] == '*' && lv[k + 1] == '/')) ++k;
+                            k = std::min(lv.size(), k + 2);
+                        } else if (k + 1 < lv.size() && lv[k] == '/' && lv[k + 1] == '/') {
+                            k = lv.size();
+                        } else {
+                            break;
+                        }
+                    }
+                };
+                size_t k = 0;
+                skip_ws_comments(line, k);
+                size_t name_start = k;
+                while (k < line.size() && is_ident_char(line[k])) ++k;
+                std::string_view dir = line.substr(name_start, k - name_start);
+                if (dir == "include_next" || dir == "import" || dir == "module") {
+                    res.safe = false;
+                    return res;
+                }
+                if (dir == "include" || dir == "embed") {
+                    skip_ws_comments(line, k);
+                    if (k >= line.size()) {
+                        res.safe = false;
+                        return res;
+                    }
+                    if (line[k] == '<') {
+                        size_t close_a = line.find('>', k + 1);
+                        if (dir == "embed" || close_a == std::string_view::npos || close_a == k + 1) {
+                            res.safe = false;
+                            return res;
+                        }
+                        res.angle_includes.emplace_back(line.substr(k + 1, close_a - k - 1));
+                    } else if (line[k] == '"') {
+                        size_t close_q = line.find('"', k + 1);
+                        if (close_q == std::string_view::npos || close_q == k + 1) {
+                            res.safe = false;
+                            return res;
+                        }
+                        std::string_view target = line.substr(k + 1, close_q - k - 1);
+                        if (target.contains('\r') || target.contains('\n')) {
+                            res.safe = false;
+                            return res;
+                        }
+                        if (dir == "include") res.quoted_includes.emplace_back(target);
+                        else res.quoted_embeds.emplace_back(target);
+                    } else {
+                        // Macro-computed #include / #embed: bypass on uncertainty.
+                        res.safe = false;
+                        return res;
+                    }
+                }
+                i = (nl == std::string_view::npos) ? s.size() : nl + 1;
+                at_line_start = true;
+                continue;
+            }
+            at_line_start = false;
+            // Raw string literal: (R|LR|uR|UR|u8R)"delim(...)delim"
+            if (i == 0 || !is_ident_char(s[i - 1])) {
+                size_t rpos = std::string_view::npos;
+                if (s.substr(i).starts_with("u8R\"")) rpos = i + 2;
+                else if ((c == 'L' || c == 'u' || c == 'U') && i + 2 < s.size() &&
+                         s[i + 1] == 'R' && s[i + 2] == '"') rpos = i + 1;
+                else if (c == 'R' && i + 1 < s.size() && s[i + 1] == '"') rpos = i;
+                if (rpos != std::string_view::npos) {
+                    size_t dstart = rpos + 2;
+                    size_t paren = s.find('(', dstart);
+                    if (paren != std::string_view::npos && paren - dstart <= 16 &&
+                        is_valid_raw_delim(s.substr(dstart, paren - dstart))) {
+                        std::string end_tok = ")" + std::string(s.substr(dstart, paren - dstart)) + "\"";
+                        size_t close_pos = s.find(end_tok, paren + 1);
+                        if (close_pos == std::string_view::npos) {
+                            res.safe = false;
+                            return res;
+                        }
+                        i = close_pos + end_tok.size();
+                        continue;
+                    }
+                }
+            }
+            if (std::isdigit(static_cast<unsigned char>(c)) && (i == 0 || !is_ident_char(s[i - 1]))) {
+                ++i;
+                while (i < s.size() && (is_ident_char(s[i]) || s[i] == '\'' || s[i] == '.')) ++i;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                char q = c;
+                ++i;
+                while (i < s.size() && s[i] != '\n') {
+                    if (s[i] == '\\' && i + 1 < s.size()) i += 2;
+                    else if (s[i] == q) {
+                        ++i;
+                        break;
+                    } else {
+                        ++i;
+                    }
+                }
+                continue;
+            }
+            ++i;
+        }
+        return res;
+    }
+
+    static bool is_lower_hex(std::string_view s, size_t exact_len) {
+        if (s.size() != exact_len) return false;
+        for (char c : s) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    static bool timespec_after(const struct timespec& a, const struct timespec& b) {
+        return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
+    }
+
+    static bool same_stat_identity(const struct stat& a, const struct stat& b) {
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+               a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+               a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
+    }
+
+    static bool check_path_symlinks_not_after(const std::string& path, const struct timespec& limit) {
+        if (path.empty() || path.front() != '/') return false;
+        size_t pos = 1;
+        while (pos < path.size()) {
+            while (pos < path.size() && path[pos] == '/') ++pos;
+            if (pos >= path.size()) break;
+            size_t slash = path.find('/', pos);
+            size_t end = (slash == std::string::npos) ? path.size() : slash;
+            std::string prefix = path.substr(0, end);
+            struct stat lst {};
+            if (lstat(prefix.c_str(), &lst) != 0) return false;
+            if (S_ISLNK(lst.st_mode) &&
+                (timespec_after(lst.st_mtim, limit) || timespec_after(lst.st_ctim, limit))) {
+                return false;
+            }
+            pos = end;
+        }
+        return true;
+    }
+
+    // Single-fd verified regular-file read: checks symlink ancestors (when compile_t0 is set),
+    // fstat before/after reading, path re-stat, and realpath identity so content and metadata match.
+    static bool read_regular_file_verified(const std::string& path,
+                                           size_t max_bytes,
+                                           const struct timespec* compile_t0,
+                                           bool keep_body,
+                                           VerifiedFile& out) {
+        if (path.empty() || path.front() != '/' || path.contains('\r') || path.contains('\n')) return false;
+        if (compile_t0 && !check_path_symlinks_not_after(path, *compile_t0)) return false;
+
+        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) return false;
+        struct FdGuard {
+            int fd;
+            ~FdGuard() {
+                if (fd >= 0) close(fd);
+            }
+        } guard{fd};
+
+        struct stat st1 {};
+        if (fstat(fd, &st1) != 0 || !S_ISREG(st1.st_mode) ||
+            st1.st_size < 0 || static_cast<size_t>(st1.st_size) > max_bytes) {
+            return false;
+        }
+        if (compile_t0 && (timespec_after(st1.st_mtim, *compile_t0) || timespec_after(st1.st_ctim, *compile_t0))) {
+            return false;
+        }
+
+        std::string buf;
+        buf.reserve(static_cast<size_t>(st1.st_size));
+        char chunk[16384];
+        for (;;) {
+            ssize_t n = read(fd, chunk, sizeof(chunk));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) break;
+            if (buf.size() + static_cast<size_t>(n) > max_bytes) return false;
+            buf.append(chunk, static_cast<size_t>(n));
+        }
+
+        struct stat st2 {};
+        if (fstat(fd, &st2) != 0 || !same_stat_identity(st1, st2) ||
+            buf.size() != static_cast<size_t>(st2.st_size)) {
+            return false;
+        }
+        struct stat st3 {};
+        if (stat(path.c_str(), &st3) != 0 || !same_stat_identity(st1, st3)) return false;
+        char rp[PATH_MAX];
+        if (!realpath(path.c_str(), rp)) return false;
+        struct stat st4 {};
+        if (stat(rp, &st4) != 0 || st4.st_dev != st1.st_dev || st4.st_ino != st1.st_ino) return false;
+
+        out.real_path = rp;
+        out.sha256 = ftl::sha256_hex(buf);
+        out.dev = st1.st_dev;
+        out.ino = st1.st_ino;
+        if (keep_body) out.body = std::move(buf);
+        else out.body.clear();
+        return true;
+    }
+
+    static void snapshot_direct_targets(const DepSafetyResult& src_safety,
+                                        const std::string& source_dir,
+                                        const std::string& prelude_path,
+                                        std::map<std::string, VerifiedFile>& out) {
+        constexpr size_t kMaxDepBytes = 8 * 1024 * 1024;
+        std::string prelude_real;
+        {
+            char rp[PATH_MAX];
+            if (realpath(prelude_path.c_str(), rp)) prelude_real = rp;
+        }
+        auto snap_list = [&](const std::vector<std::string>& targets) {
+            for (const auto& t : targets) {
+                if (t.empty() || t.contains('\r') || t.contains('\n')) continue;
+                std::string cand = (t.front() == '/') ? t : fs::join_path(source_dir, t);
+                if (out.contains(cand)) continue;
+                VerifiedFile vf;
+                if (read_regular_file_verified(cand, kMaxDepBytes, nullptr, false, vf)) {
+                    if (!prelude_real.empty() && vf.real_path == prelude_real) continue;
+                    out.emplace(std::move(cand), std::move(vf));
+                }
+            }
+        };
+        snap_list(src_safety.quoted_includes);
+        snap_list(src_safety.quoted_embeds);
+    }
+
+    static bool verify_quoted_targets(const std::vector<std::string>& targets,
+                                      const std::string& file_dir,
+                                      const std::vector<std::string>& resolved_deps,
+                                      const std::string& allow_prelude_real,
+                                      const struct timespec& compile_t0,
+                                      std::vector<std::string>& extra_watch_paths,
+                                      std::vector<std::string>* resolved_out = nullptr) {
+        for (const auto& t : targets) {
+            if (t.empty() || t.contains('\r') || t.contains('\n')) return false;
+            std::string cand = (t.front() == '/') ? t : fs::join_path(file_dir, t);
+            if (cand.empty() || cand.front() != '/') return false;
+            if (!check_path_symlinks_not_after(cand, compile_t0)) return false;
+            struct stat st {};
+            if (stat(cand.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+            if (timespec_after(st.st_mtim, compile_t0) || timespec_after(st.st_ctim, compile_t0)) return false;
+            char rp[PATH_MAX];
+            if (!realpath(cand.c_str(), rp)) return false;
+            std::string real(rp);
+            if (!allow_prelude_real.empty() && real == allow_prelude_real) continue;
+            if (!std::binary_search(resolved_deps.begin(), resolved_deps.end(), real)) return false;
+            if (resolved_out) resolved_out->push_back(real);
+            extra_watch_paths.push_back(std::move(cand));
+        }
+        return true;
+    }
+
+    static bool build_verified_dep_manifest(const std::vector<std::string>& raw_dep_files,
+                                            const std::string& src_path,
+                                            const std::string& prelude_path,
+                                            const std::string& source_dir,
+                                            const DepSafetyResult& src_safety,
+                                            const std::map<std::string, VerifiedFile>& pre_snaps,
+                                            const struct timespec& compile_t0,
+                                            std::string& manifest_body_out) {
+        constexpr size_t kMaxDepFiles = 128;
+        constexpr size_t kMaxDepBytes = 8 * 1024 * 1024;
+        std::vector<std::string> ext_deps;
+        for (const auto& d : raw_dep_files) {
+            if (d == src_path || d == prelude_path) continue;
+            if (d.empty() || d.front() != '/' || d.contains('\n') || d.contains('\r')) return false;
+            ext_deps.push_back(d);
+        }
+        std::sort(ext_deps.begin(), ext_deps.end());
+        ext_deps.erase(std::unique(ext_deps.begin(), ext_deps.end()), ext_deps.end());
+        if (ext_deps.size() > kMaxDepFiles) return false;
+
+        std::string prelude_real;
+        {
+            char rp[PATH_MAX];
+            if (realpath(prelude_path.c_str(), rp)) prelude_real = rp;
+        }
+        std::vector<std::string> resolved_deps;
+        resolved_deps.reserve(ext_deps.size());
+        std::map<std::string, VerifiedFile> verified_deps;
+        for (const auto& d : ext_deps) {
+            VerifiedFile vf;
+            if (!read_regular_file_verified(d, kMaxDepBytes, &compile_t0, true, vf)) return false;
+            resolved_deps.push_back(vf.real_path);
+            verified_deps.emplace(d, std::move(vf));
+        }
+        std::sort(resolved_deps.begin(), resolved_deps.end());
+        resolved_deps.erase(std::unique(resolved_deps.begin(), resolved_deps.end()), resolved_deps.end());
+
+        std::vector<std::string> extra_watch;
+        std::vector<std::string> included_reals;
+        std::vector<std::string> embed_reals;
+        if (!verify_quoted_targets(src_safety.quoted_includes, source_dir, resolved_deps, prelude_real,
+                                   compile_t0, extra_watch, &included_reals)) {
+            return false;
+        }
+        if (!verify_quoted_targets(src_safety.quoted_embeds, source_dir, resolved_deps, prelude_real,
+                                   compile_t0, extra_watch, &embed_reals)) {
+            return false;
+        }
+
+        // Mark any angle-bracket #include that could refer to an external disk file as included.
+        auto mark_angle_includes = [&](const std::vector<std::string>& angles) {
+            for (const auto& t : angles) {
+                if (t.empty()) continue;
+                std::string cand = (t.front() == '/') ? t : fs::join_path(source_dir, t);
+                char rp[PATH_MAX];
+                if (realpath(cand.c_str(), rp)) included_reals.emplace_back(rp);
+                for (const auto& r : resolved_deps) {
+                    if (r == t || (r.size() > t.size() && r.ends_with(t) && r[r.size() - t.size() - 1] == '/')) {
+                        included_reals.push_back(r);
+                    }
+                }
+            }
+        };
+        mark_angle_includes(src_safety.angle_includes);
+
+        // Scan included headers iteratively; files strictly referenced only by #embed (never
+        // #include) are raw byte payloads and skip C++ preprocessor scanning while still being
+        // verified by SHA-256, (dev, ino), and realpath.
+        std::vector<std::string> scanned_headers;
+        auto is_in_vec = [](const std::vector<std::string>& v, const std::string& x) {
+            return std::find(v.begin(), v.end(), x) != v.end();
+        };
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (const auto& [d, vf] : verified_deps) {
+                if (is_in_vec(scanned_headers, d)) continue;
+                bool strictly_embed_only = !is_in_vec(included_reals, vf.real_path) &&
+                                           is_in_vec(embed_reals, vf.real_path);
+                if (strictly_embed_only) continue;
+                scanned_headers.push_back(d);
+                progress = true;
+                auto ds = analyze_dep_safety(vf.body);
+                if (!ds.safe) return false;
+                if (!verify_quoted_targets(ds.quoted_includes, fs::parent_dir(d), resolved_deps, "",
+                                           compile_t0, extra_watch, &included_reals)) {
+                    return false;
+                }
+                if (!verify_quoted_targets(ds.quoted_embeds, fs::parent_dir(d), resolved_deps, "",
+                                           compile_t0, extra_watch, &embed_reals)) {
+                    return false;
+                }
+                mark_angle_includes(ds.angle_includes);
+            }
+        }
+
+        // Also record any quoted path spelling that differs from FTLC's depfile output
+        // (e.g., symlink paths if a compiler resolves them) so symlink retargets invalidate.
+        for (const auto& wp : extra_watch) {
+            if (verified_deps.contains(wp)) continue;
+            if (verified_deps.size() >= kMaxDepFiles) return false;
+            VerifiedFile vf;
+            if (!read_regular_file_verified(wp, kMaxDepBytes, &compile_t0, false, vf)) return false;
+            verified_deps.emplace(wp, std::move(vf));
+        }
+
+        // Verify direct targets did not change content, inode, or symlink resolution during compile.
+        for (const auto& [cand, pre] : pre_snaps) {
+            auto it = verified_deps.find(cand);
+            if (it == verified_deps.end()) return false;
+            const auto& post = it->second;
+            if (post.dev != pre.dev || post.ino != pre.ino ||
+                post.real_path != pre.real_path || post.sha256 != pre.sha256) {
+                return false;
+            }
+        }
+
+        manifest_body_out.clear();
+        for (const auto& [d, vf] : verified_deps) {
+            manifest_body_out += vf.sha256;
+            manifest_body_out.push_back(' ');
+            manifest_body_out += std::to_string(static_cast<uint64_t>(vf.dev));
+            manifest_body_out.push_back(':');
+            manifest_body_out += std::to_string(static_cast<uint64_t>(vf.ino));
+            manifest_body_out.push_back(' ');
+            manifest_body_out += std::to_string(d.size());
+            manifest_body_out.push_back(':');
+            manifest_body_out += d;
+            manifest_body_out.push_back(' ');
+            manifest_body_out += std::to_string(vf.real_path.size());
+            manifest_body_out.push_back(':');
+            manifest_body_out += vf.real_path;
+            manifest_body_out.push_back('\n');
+        }
+        return true;
+    }
+
+    static bool parse_u64_until(std::string_view line, size_t& pos, char delim, uint64_t& out) {
+        size_t start = pos;
+        uint64_t v = 0;
+        while (pos < line.size() && line[pos] != delim) {
+            char c = line[pos];
+            if (c < '0' || c > '9') return false;
+            uint64_t d = static_cast<uint64_t>(c - '0');
+            if (v > (UINT64_MAX - d) / 10) return false;
+            v = v * 10 + d;
+            ++pos;
+        }
+        if (pos == start || pos >= line.size() || line[pos] != delim) return false;
+        ++pos;
+        out = v;
+        return true;
+    }
+
+    static bool load_dep_cache(const std::string& deps_path,
+                               const std::string& cache_dir,
+                               std::string& out_bin_path,
+                               std::vector<std::string>& out_ext_deps) {
+        constexpr size_t kMaxDepFiles = 128;
+        constexpr size_t kMaxDepBytes = 8 * 1024 * 1024;
+        std::string raw, err;
+        if (!fs::read_file(deps_path, raw, err, 1024 * 1024)) return false;
+        size_t nl = raw.find('\n');
+        std::string_view header = (nl == std::string::npos) ? std::string_view(raw) : std::string_view(raw).substr(0, nl);
+        if (!header.starts_with("v2 ")) return false;
+        std::string_view final_key = header.substr(3);
+        if (!is_lower_hex(final_key, 24)) return false;
+        std::string cand_bin = cache_dir + "/cell-" + std::string(final_key);
+        struct stat bst {};
+        if (stat(cand_bin.c_str(), &bst) != 0 || !S_ISREG(bst.st_mode) || access(cand_bin.c_str(), X_OK) != 0) {
+            return false;
+        }
+
+        out_ext_deps.clear();
+        if (nl != std::string::npos) {
+            size_t pos = nl + 1;
+            while (pos < raw.size()) {
+                size_t end = raw.find('\n', pos);
+                std::string_view line = (end == std::string::npos) ? std::string_view(raw).substr(pos)
+                                                                   : std::string_view(raw).substr(pos, end - pos);
+                if (!line.empty()) {
+                    if (out_ext_deps.size() >= kMaxDepFiles) return false;
+                    if (line.size() < 70 || line[64] != ' ') return false;
+                    std::string_view want_sha = line.substr(0, 64);
+                    if (!is_lower_hex(want_sha, 64)) return false;
+                    size_t p = 65;
+                    uint64_t want_dev = 0, want_ino = 0, path_len = 0, real_len = 0;
+                    if (!parse_u64_until(line, p, ':', want_dev)) return false;
+                    if (!parse_u64_until(line, p, ' ', want_ino)) return false;
+                    if (!parse_u64_until(line, p, ':', path_len)) return false;
+                    if (path_len == 0 || path_len > PATH_MAX || p + path_len >= line.size() ||
+                        line[p + path_len] != ' ') {
+                        return false;
+                    }
+                    std::string dep(line.substr(p, static_cast<size_t>(path_len)));
+                    p += static_cast<size_t>(path_len) + 1;
+                    if (!parse_u64_until(line, p, ':', real_len)) return false;
+                    if (real_len == 0 || real_len > PATH_MAX || p + real_len != line.size()) return false;
+                    std::string_view want_real = line.substr(p, static_cast<size_t>(real_len));
+                    if (dep.front() != '/' || want_real.front() != '/') return false;
+
+                    VerifiedFile vf;
+                    if (!read_regular_file_verified(dep, kMaxDepBytes, nullptr, false, vf)) return false;
+                    if (static_cast<uint64_t>(vf.dev) != want_dev ||
+                        static_cast<uint64_t>(vf.ino) != want_ino ||
+                        vf.real_path != want_real ||
+                        vf.sha256 != want_sha) {
+                        return false;
+                    }
+                    out_ext_deps.push_back(std::move(dep));
+                }
+                if (end == std::string::npos) break;
+                pos = end + 1;
+            }
+        }
+        (void)utimensat(AT_FDCWD, deps_path.c_str(), nullptr, 0);
+        (void)utimensat(AT_FDCWD, cand_bin.c_str(), nullptr, 0);
+        out_bin_path = std::move(cand_bin);
+        return true;
+    }
 
     static bool read_depfile(const std::string& dep_path, std::vector<std::string>& out) {
         std::string raw, err;
@@ -1345,7 +2085,7 @@ private:
     static void collect_header_line_directives(std::vector<std::string>& files,
                                                const std::string& src_path,
                                                const std::string& prelude_path) {
-        size_t initial = std::min<size_t>(files.size(), 64);
+        size_t initial = std::min<size_t>(files.size(), 128);
         std::vector<std::string> extra;
         for (size_t i = 0; i < initial; ++i) {
             if (files[i] == src_path || files[i] == prelude_path) continue;
